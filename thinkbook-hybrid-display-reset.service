@@ -1,6 +1,8 @@
 [Unit]
 Description=Retrain eDP display after returning from Android Tablet mode
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+TimeoutStartSec=45
 ExecStart=/usr/lib/thinkbook-hybrid/retrain-display.sh
