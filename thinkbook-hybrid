@@ -6,6 +6,7 @@ import glob
 import os
 import subprocess
 import sys
+import time
 
 WMI_GUID_PREFIX = "E8FFBD48-5673-1B2D-816F-C01E972A130E"
 WMI_SYSFS_GLOB = f"/sys/bus/wmi/devices/{WMI_GUID_PREFIX}*"
@@ -115,6 +116,37 @@ def fmt_val(raw, mapping=None):
     return raw
 
 
+def find_hwmon_dir(wmi_dir):
+    for path in sorted(glob.glob(os.path.join(wmi_dir, "hwmon", "hwmon*"))):
+        if os.path.exists(os.path.join(path, "fan1_input")):
+            return path
+    for name_file in sorted(glob.glob("/sys/class/hwmon/hwmon*/name")):
+        try:
+            with open(name_file, "r", encoding="utf-8") as f:
+                if f.read().strip() == "thinkbook_hybrid":
+                    return os.path.dirname(name_file)
+        except OSError:
+            continue
+    return None
+
+
+def read_fan_rpms(wmi_dir):
+    hwmon_dir = find_hwmon_dir(wmi_dir)
+    if not hwmon_dir:
+        return None, None
+    f1 = read_attr(hwmon_dir, "fan1_input")
+    f2 = read_attr(hwmon_dir, "fan2_input")
+    return f1, f2
+
+
+def fmt_threshold(raw, default_pct):
+    if raw is None:
+        return "n/a (upgrade driver to v1.3.0+)"
+    if raw == "unset":
+        return f"EC default ({default_pct}%)"
+    return f"{raw}%"
+
+
 def print_status(wmi_dir):
     slate_status = read_attr(wmi_dir, "slate_status")
     panel_owner = read_attr(wmi_dir, "slate_panel_owner")
@@ -123,15 +155,30 @@ def print_status(wmi_dir):
     auto_en = read_attr(wmi_dir, "auto_enable")
     amp = read_attr(wmi_dir, "android_smart_amp")
     batt_pol = read_attr(wmi_dir, "base_battery_output_policy")
+    base_min = read_attr(wmi_dir, "base_battery_min_level")
+    tab_max = read_attr(wmi_dir, "tablet_charge_max_level")
     ac_pol = read_attr(wmi_dir, "ac_charging_policy")
     cam_pol = read_attr(wmi_dir, "hybrid_camera_policy")
     mtp = read_attr(wmi_dir, "mtp_and_acm")
     skey = read_attr(wmi_dir, "smart_key_swap")
     anim = read_attr(wmi_dir, "animation_function")
     aud_pol = read_attr(wmi_dir, "hybrid_audio_policy")
+    fan_full = read_attr(wmi_dir, "fan_full_speed")
+    fan1, fan2 = read_fan_rpms(wmi_dir)
 
     auto_str = "ON (1)" if auto_en == "1" else "OFF (0)" if auto_en == "0" else fmt_val(auto_en)
     amp_str = "Enabled (2)" if amp == "2" else "Stopped (1)" if amp == "1" else fmt_val(amp)
+    fan_full_str = (
+        "FULL SPEED (1)"
+        if fan_full == "1"
+        else "Auto (0)"
+        if fan_full == "0"
+        else "n/a (upgrade driver to v1.3.0-2+)"
+    )
+    if fan1 is not None and fan2 is not None:
+        fans_str = f"Fan 1: {fan1} RPM, Fan 2: {fan2} RPM"
+    else:
+        fans_str = "n/a (upgrade driver to v1.3.0+)"
 
     print("\n=== ThinkBook Plus Gen 5 Hybrid Status ===")
     print(f"  Device:                 {os.path.basename(wmi_dir)}")
@@ -139,13 +186,17 @@ def print_status(wmi_dir):
     print(f"  Display owner:          {fmt_val(panel_owner, PANEL_OWNER_MAP)}")
     print(f"  Lid status:             {fmt_val(lid)}")
     print(f"  Tablet battery:         {fmt_slate_battery(batt_raw, slate_status)}")
+    print(f"  Station fans:           {fans_str}")
+    print(f"  Fan boost (dust-clean): {fan_full_str}")
     print("  --- Audio ---")
     print(f"  Tablet speakers auto:   {auto_str}")
     print(f"  Android Smart AMP:      {amp_str}")
     print(f"  Hybrid audio policy:    {fmt_val(aud_pol)}")
     print("  --- Power & Policies ---")
     print(f"  Battery sharing mode:   {fmt_val(batt_pol, BATTERY_POLICY_MAP)}")
-    print(f"  AC charging policy:     {fmt_val(ac_pol)}")
+    print(f"  EQ base min threshold:  {fmt_threshold(base_min, 0)}")
+    print(f"  EQ tablet max charge:   {fmt_threshold(tab_max, 10)}")
+    print(f"  AC charging policy:     {fmt_val(ac_pol)} (unused in EC)")
     print(f"  Hybrid camera policy:   {fmt_val(cam_pol)}")
     print(f"  USB MTP & ACM:          {fmt_val(mtp)}")
     print(f"  Smart Key swap:         {fmt_val(skey)}")
@@ -207,18 +258,85 @@ def menu_audio(wmi_dir):
 
 def menu_battery(wmi_dir):
     cur = read_attr(wmi_dir, "base_battery_output_policy")
-    print("\n--- Battery Sharing Mode (on battery power) ---")
-    print(f"  Current mode: {fmt_val(cur, BATTERY_POLICY_MAP)}")
-    print("  1) Tablet First (2) — Base battery prioritizes keeping the tablet charged")
-    print("  2) Equalize / EQ (3) — Base and tablet batteries discharge evenly")
+    base_min = read_attr(wmi_dir, "base_battery_min_level")
+    tab_max = read_attr(wmi_dir, "tablet_charge_max_level")
+    print("\n--- Battery Sharing Mode & Thresholds (on battery power) ---")
+    print(f"  Current mode:       {fmt_val(cur, BATTERY_POLICY_MAP)}")
+    print(f"  EQ base min %:      {fmt_threshold(base_min, 0)}")
+    print(f"  EQ tablet max %:    {fmt_threshold(tab_max, 10)}")
+    print("  1) Tablet First (2) — Base charges tablet up to 99% (resumes < 95%)")
+    print("  2) Equalize / EQ (3) — Base charges tablet only within thresholds below")
+    print("  3) Disable base->tablet charging on battery (EQ + tablet max 0%)")
+    print("  4) Set EQ base battery minimum % (stop sharing below this %, default 0%)")
+    print("  5) Set EQ tablet battery maximum % (only charge tablet <= this %, default 10%)")
     print("  0) Back")
-    c = prompt_choice("Select [0-2]: ", ["0", "1", "2"])
+    c = prompt_choice("Select [0-5]: ", ["0", "1", "2", "3", "4", "5"])
     if c == "1":
         if write_attr(wmi_dir, "base_battery_output_policy", 2):
             print("Set battery sharing mode to Tablet First (2).")
     elif c == "2":
         if write_attr(wmi_dir, "base_battery_output_policy", 3):
             print("Set battery sharing mode to Equalize / EQ (3).")
+    elif c == "3":
+        if write_attr(wmi_dir, "base_battery_output_policy", 3) and write_attr(
+            wmi_dir, "tablet_charge_max_level", 0
+        ):
+            print("Disabled base-to-tablet charging on battery (EQ mode, tablet max = 0%).")
+    elif c == "4":
+        val = prompt_int("Enter base battery minimum % [0-100] (Enter to cancel): ", 0, 100)
+        if val is not None and write_attr(wmi_dir, "base_battery_min_level", val):
+            print(f"Set EQ base minimum threshold to {val}% (BOPL 0x01{val:02x}).")
+    elif c == "5":
+        val = prompt_int("Enter tablet battery maximum % [0-100] (Enter to cancel): ", 0, 100)
+        if val is not None and write_attr(wmi_dir, "tablet_charge_max_level", val):
+            print(f"Set EQ tablet maximum threshold to {val}% (BOPL 0x03{val:02x}).")
+
+
+def run_dust_clean(wmi_dir, seconds):
+    print(f"Starting dust-cleaning fan boost (100% full speed) for {seconds}s... Press Ctrl+C to stop early.")
+    if not write_attr(wmi_dir, "fan_full_speed", 1):
+        return False
+    try:
+        for remaining in range(seconds, 0, -1):
+            f1, f2 = read_fan_rpms(wmi_dir)
+            rpm_info = f" | Fan 1: {f1} RPM, Fan 2: {f2} RPM" if f1 is not None and f2 is not None else ""
+            print(f"\r  Time left: {remaining:3d}s{rpm_info}   ", end="", flush=True)
+            time.sleep(1)
+        print()
+    except KeyboardInterrupt:
+        print("\nInterrupted — restoring automatic fan control...")
+    finally:
+        if write_attr(wmi_dir, "fan_full_speed", 0):
+            print("Dust-cleaning boost disabled — EC will smoothly ramp fans down to auto speed (~30-60s).")
+    return True
+
+
+def menu_fans(wmi_dir):
+    cur = read_attr(wmi_dir, "fan_full_speed")
+    f1, f2 = read_fan_rpms(wmi_dir)
+    rpm_str = f"Fan 1: {f1} RPM, Fan 2: {f2} RPM" if f1 is not None and f2 is not None else "n/a"
+    cur_str = "FULL SPEED (1)" if cur == "1" else "Auto (0)" if cur == "0" else fmt_val(cur)
+    print("\n--- Fans & Dust-Cleaning Boost ---")
+    print(f"  Current RPMs: {rpm_str}")
+    print(f"  Current mode: {cur_str}")
+    print("  1) Run 30-second dust-cleaning fan boost (100% speed, auto-restores)")
+    print("  2) Run custom-duration dust-cleaning fan boost (5-180s)")
+    print("  3) Turn full-speed fan boost ON  (manual — remember to turn off)")
+    print("  4) Turn full-speed fan boost OFF (return to automatic EC curve)")
+    print("  0) Back")
+    c = prompt_choice("Select [0-4]: ", ["0", "1", "2", "3", "4"])
+    if c == "1":
+        run_dust_clean(wmi_dir, 30)
+    elif c == "2":
+        secs = prompt_int("Enter duration in seconds [5-180] (Enter to cancel): ", 5, 180)
+        if secs is not None:
+            run_dust_clean(wmi_dir, secs)
+    elif c == "3":
+        if write_attr(wmi_dir, "fan_full_speed", 1):
+            print("Full-speed fan boost enabled (100% PWM).")
+    elif c == "4":
+        if write_attr(wmi_dir, "fan_full_speed", 0):
+            print("Full-speed fan boost disabled (automatic EC curve restored).")
 
 
 def menu_tablet_switch(wmi_dir):
@@ -238,8 +356,8 @@ def menu_advanced(wmi_dir):
         ("3", "smart_key_swap", "Smart Key swap", 0, 255, True),
         ("4", "animation_function", "Panel auto-switch animation", 0, 2, True),
         ("5", "hybrid_audio_policy", "Hybrid audio policy", 0, 255, True),
-        ("6", "ac_charging_policy", "AC charging policy (experimental)", 0, 255, True),
-        ("7", "battery_output_level", "Battery output level (experimental)", 0, 100, False),
+        ("6", "ac_charging_policy", "AC charging policy (unused in EC)", 0, 255, True),
+        ("7", "battery_output_level", "Raw BOPL u16 (0x01XX/0x03XX)", 0, 65535, False),
     ]
     print("\n--- Advanced WMI Settings (firmware-defined / experimental) ---")
     for key, attr, label, _, _, readable in items:
@@ -261,12 +379,13 @@ def interactive_loop(wmi_dir):
         print_status(wmi_dir)
         print("\nWhat would you like to configure?")
         print("  1) Tablet Speakers (Audio)")
-        print("  2) Battery Sharing Mode (Tablet First / Equalize)")
-        print("  3) Switch Display to Android Tablet Mode")
-        print("  4) Advanced WMI Settings (Camera, MTP/ACM, Smart Key, Experimental)")
+        print("  2) Battery Sharing Mode & Thresholds")
+        print("  3) Fans (Dust-Cleaning Full-Speed Boost)")
+        print("  4) Switch Display to Android Tablet Mode")
+        print("  5) Advanced WMI Settings (Camera, MTP/ACM, Smart Key, Raw BOPL)")
         print("  r) Refresh status")
         print("  q) Quit")
-        c = prompt_choice("Select [1-4, r, q]: ", ["1", "2", "3", "4", "r", "q"])
+        c = prompt_choice("Select [1-5, r, q]: ", ["1", "2", "3", "4", "5", "r", "q"])
         if c in (None, "q"):
             return 0
         if c == "r":
@@ -276,8 +395,10 @@ def interactive_loop(wmi_dir):
         elif c == "2":
             menu_battery(wmi_dir)
         elif c == "3":
-            menu_tablet_switch(wmi_dir)
+            menu_fans(wmi_dir)
         elif c == "4":
+            menu_tablet_switch(wmi_dir)
+        elif c == "5":
             menu_advanced(wmi_dir)
 
 
@@ -293,9 +414,26 @@ def main():
     p_spk = sub.add_parser("speakers", help="Control docked tablet speakers")
     p_spk.add_argument("action", choices=["on", "off", "auto-on", "auto-off"])
 
-    p_bat = sub.add_parser("battery", help="Configure battery sharing mode")
-    p_bat.add_argument("mode", choices=["tablet-first", "eq", "level"])
-    p_bat.add_argument("value", nargs="?", type=int, help="Threshold (0-100) when mode is 'level'")
+    p_bat = sub.add_parser("battery", help="Configure battery sharing mode and thresholds")
+    p_bat.add_argument(
+        "mode",
+        choices=["tablet-first", "eq", "no-charge", "base-min", "tablet-max", "level"],
+    )
+    p_bat.add_argument(
+        "value",
+        nargs="?",
+        help="Percentage (0-100) for base-min/tablet-max, or raw u16 (e.g. 0x0300) for level",
+    )
+
+    p_fan = sub.add_parser("fan", help="Control Station dust-cleaning / full-speed fan boost")
+    p_fan.add_argument("action", choices=["dust-clean", "full", "auto"])
+    p_fan.add_argument(
+        "seconds",
+        nargs="?",
+        type=int,
+        default=30,
+        help="Duration in seconds for 'dust-clean' (5-180, default: 30)",
+    )
 
     p_tab = sub.add_parser("tablet", help="Switch display to Android Tablet mode")
     p_tab.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
@@ -340,11 +478,47 @@ def main():
             return 0 if write_attr(wmi_dir, "base_battery_output_policy", 2) else 1
         if args.mode == "eq":
             return 0 if write_attr(wmi_dir, "base_battery_output_policy", 3) else 1
-        if args.mode == "level":
-            if args.value is None or not (0 <= args.value <= 100):
-                print("Error: 'battery level' requires a value between 0 and 100.", file=sys.stderr)
+        if args.mode == "no-charge":
+            ok = write_attr(wmi_dir, "base_battery_output_policy", 3) and write_attr(
+                wmi_dir, "tablet_charge_max_level", 0
+            )
+            return 0 if ok else 1
+        if args.mode in ("base-min", "tablet-max"):
+            try:
+                val = int(args.value, 0) if args.value is not None else -1
+            except ValueError:
+                val = -1
+            if not (0 <= val <= 100):
+                print(f"Error: 'battery {args.mode}' requires a percentage between 0 and 100.", file=sys.stderr)
                 return 2
-            return 0 if write_attr(wmi_dir, "battery_output_level", args.value) else 1
+            attr = "base_battery_min_level" if args.mode == "base-min" else "tablet_charge_max_level"
+            return 0 if write_attr(wmi_dir, attr, val) else 1
+        if args.mode == "level":
+            try:
+                val = int(args.value, 0) if args.value is not None else -1
+            except ValueError:
+                val = -1
+            if not (0 <= val <= 0xFFFF):
+                print("Error: 'battery level' requires a 16-bit integer (e.g. 0x0114 or 0x0332).", file=sys.stderr)
+                return 2
+            return 0 if write_attr(wmi_dir, "battery_output_level", val) else 1
+
+    if args.cmd == "fan":
+        if args.action == "dust-clean":
+            if not (5 <= args.seconds <= 180):
+                print("Error: 'fan dust-clean' duration must be between 5 and 180 seconds.", file=sys.stderr)
+                return 2
+            return 0 if run_dust_clean(wmi_dir, args.seconds) else 1
+        if args.action == "full":
+            if write_attr(wmi_dir, "fan_full_speed", 1):
+                print("Full-speed fan boost enabled (100% PWM).")
+                return 0
+            return 1
+        if args.action == "auto":
+            if write_attr(wmi_dir, "fan_full_speed", 0):
+                print("Full-speed fan boost disabled (automatic EC curve restored).")
+                return 0
+            return 1
 
     if args.cmd == "tablet":
         if not args.yes:

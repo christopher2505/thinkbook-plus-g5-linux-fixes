@@ -16,4 +16,4 @@ src/
 *.pkg.tar.*
 __pycache__/
 
-__pycache__/
+firmware/

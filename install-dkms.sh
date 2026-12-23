@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PKG_NAME="thinkbook-hybrid-wmi"
-PKG_VER="1.2.0"
+PKG_VER="1.3.0"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DST_DIR="/usr/src/${PKG_NAME}-${PKG_VER}"
 

@@ -6,7 +6,7 @@
 
 Complete native Linux fix for the **Lenovo ThinkBook Plus Gen 5 Hybrid** (**ThinkBook Plus G5 Hybrid**, model **`21N9`**, 14" Intel Core Ultra Meteor Lake-P Station + detachable Android Hybrid Tab, audio subsystem ID **`17aa:38fd`**).
 
-Fixes **no sound on base speakers**, **silent docked tablet speakers**, **black screen & popup when switching back from Android Tablet mode**, and exposes native Linux **WMI hardware controls** (tablet battery %, battery sharing mode, software Tablet switch) via DKMS and a guided CLI.
+Fixes **no sound on base speakers**, **silent docked tablet speakers**, **black screen & popup when switching back from Android Tablet mode**, and exposes native Linux **WMI hardware controls & dual-fan RPM `hwmon` telemetry** (tablet battery %, custom battery-sharing thresholds, software Tablet switch, Fan 1/2 RPM) via DKMS and a guided CLI.
 
 ---
 
@@ -18,7 +18,7 @@ Fixes **no sound on base speakers**, **silent docked tablet speakers**, **black 
 | **Docked Android tablet speakers stay silent** (audio only plays from laptop base, unlike Windows dual-speaker output) | Tablet Smart AMP stays muted until EC WMI `LENOVO_TB_G5_CTRL` receives `AndroidSmartAmpControl(2)` | DKMS driver (`thinkbook_hybrid_wmi`) auto-enables on boot/resume/lid-open/mode-switch and releases on sleep/shutdown |
 | **Screen stays black after switching back from Android Tablet mode** until closing & reopening the lid | EC muxes `eDP-1` away from Intel `i915` to Android and back without triggering an eDP link retrain | WMI `pc_mode` uevent + udev/systemd runs a quick DPMS off→on retrain (KDE, GNOME, wlroots, X11) |
 | **Spurious "Only use built-in screen" / Display Switch popup** after returning from Tablet mode | EC fires `Notify(GFX0, 0x81)`, causing `acpi_video` (`Video Bus`) to emit `KEY_SWITCHVIDEOMODE` | `modprobe.d` quirk (`thinkbook-hybrid-video.conf`) sets `options video report_key_events=2` |
-| **No Linux control for Hybrid Center features** (tablet battery %, Tablet First vs. Equalize battery sharing, software Tablet switch) | Mainline Linux has no driver for `LENOVO_TB_G5_CTRL` (`E8FFBD48-5673-1B2D-816F-C01E972A130E`) | Sysfs controls + interactive guided CLI (`thinkbook-hybrid`) |
+| **No Linux control for Hybrid Center features or fan RPM telemetry** (tablet battery %, battery sharing thresholds, software Tablet switch, dual-fan RPM) | Mainline Linux has no driver for `LENOVO_TB_G5_CTRL` (`E8FFBD48-5673-1B2D-816F-C01E972A130E`) or Compal EC fan RPM registers (`0x06`/`0xFE`) | Sysfs controls + `hwmon` (`thinkbook_hybrid`) dual-fan RPM + interactive guided CLI (`thinkbook-hybrid`) |
 
 Volume control (PipeWire / WirePlumber / PulseAudio) controls **both** the Station and docked Tablet speakers together, and DKMS rebuilds the kernel module automatically on every kernel update.
 
@@ -30,8 +30,9 @@ Volume control (PipeWire / WirePlumber / PulseAudio) controls **both** the Stati
 - [Camera Tips (Tablet Back Camera & IR Face Unlock)](#camera-tips-tablet-back-camera--ir-face-unlock)
 - [Troubleshooting](#troubleshooting)
 - [Uninstall](#uninstall)
-- [WMI Sysfs Controls](#wmi-sysfs-controls)
+- [WMI Sysfs Controls & Fan Telemetry](#wmi-sysfs-controls--fan-telemetry)
 - [How It Works (Technical Details)](#how-it-works-technical-details)
+- [EC Firmware & Register Reference](#ec-firmware--register-reference-ite8380-ec-v143--compal-lb455)
 
 ---
 
@@ -123,11 +124,18 @@ thinkbook-hybrid
 Direct subcommands are also available for scripts and desktop shortcuts (e.g. KDE Plasma / GNOME):
 
 ```bash
-thinkbook-hybrid status                # Show dock state, tablet battery %, audio & policy status
+thinkbook-hybrid status                # Show dock state, tablet battery %, fan RPMs, audio & policies
 thinkbook-hybrid speakers on           # Enable / re-trigger docked tablet speakers
 thinkbook-hybrid speakers auto-on      # Enable automatic recovery (default)
-thinkbook-hybrid battery tablet-first  # Base battery prioritizes charging the tablet
-thinkbook-hybrid battery eq            # Base & tablet batteries discharge evenly
+thinkbook-hybrid battery tablet-first  # Base battery charges docked tablet up to 99%
+thinkbook-hybrid battery eq            # Base charges tablet only within EQ thresholds
+thinkbook-hybrid battery no-charge     # Stop base-to-tablet charging on battery (EQ + tablet max 0%)
+thinkbook-hybrid battery base-min 20   # Stop sharing power below 20% base battery (EQ mode)
+thinkbook-hybrid battery tablet-max 50 # Charge tablet up to 50% on battery (EQ mode)
+thinkbook-hybrid fan dust-clean        # 30s 100% full-speed dust-cleaning fan boost (auto-restores)
+thinkbook-hybrid fan dust-clean 60     # Custom duration (5-180s) dust-cleaning burst
+thinkbook-hybrid fan full              # Turn 100% full-speed fan boost ON manually
+thinkbook-hybrid fan auto              # Return fans to automatic EC thermal curve
 thinkbook-hybrid tablet                # Switch display to Android Tablet mode (add --yes to skip prompt)
 ```
 
@@ -166,8 +174,8 @@ sudo pacman -R thinkbook-plus-g5-audio-dkms
 
 ```bash
 sudo rmmod thinkbook_hybrid_wmi
-sudo dkms remove thinkbook-hybrid-wmi/1.2.0 --all
-sudo rm -rf /usr/src/thinkbook-hybrid-wmi-1.2.0 \
+sudo dkms remove thinkbook-hybrid-wmi/1.3.0 --all
+sudo rm -rf /usr/src/thinkbook-hybrid-wmi-1.3.0 \
     /etc/modules-load.d/thinkbook-hybrid-wmi.conf \
     /etc/modprobe.d/thinkbook-tas2781.conf \
     /etc/modprobe.d/thinkbook-hybrid-video.conf \
@@ -181,9 +189,11 @@ sudo systemctl daemon-reload
 
 ---
 
-## WMI Sysfs Controls
+## WMI Sysfs Controls & Fan Telemetry
 
-All controls are exposed directly by the kernel driver under `/sys/bus/wmi/devices/E8FFBD48-5673-1B2D-816F-C01E972A130E-22/` (the trailing `-22` instance suffix may vary slightly depending on BIOS version; `thinkbook-hybrid` detects it automatically).
+All WMI controls are exposed directly by the kernel driver under `/sys/bus/wmi/devices/E8FFBD48-5673-1B2D-816F-C01E972A130E-22/` (the trailing `-22` instance suffix may vary slightly depending on BIOS version; `thinkbook-hybrid` detects it automatically).
+
+In addition, the driver registers a standard Linux `hwmon` device named **`thinkbook_hybrid`** (`/sys/class/hwmon/hwmon*/`, visible to `sensors`, KDE System Monitor, and `thinkbook-hybrid status`) exposing live dual-fan RPMs read from the Station EC (`fan1_input` / `fan1_label` = `Fan 1`, `fan2_input` / `fan2_label` = `Fan 2`).
 
 > **Note:** Several controls talk to the docked Android tablet through the Embedded Controller (EC). When the tablet is physically detached (`slate_status = 1`), the firmware returns `255` (`0xFF`) for tablet-dependent queries/commands.
 
@@ -221,25 +231,37 @@ All controls are exposed directly by the kernel driver under `/sys/bus/wmi/devic
 
 ### Power & Battery Sharing Policies
 
-These mirror the dual-battery power settings found in Lenovo Hybrid Center on Windows, which persist in the EC and otherwise cannot be changed from Linux:
+These mirror and extend the dual-battery power settings in the EC (`ITE8380-EC-V1.43`), which otherwise cannot be changed from Linux:
 
 - **`base_battery_output_policy`** (`RW`, values: `0`–`255`)
-  Controls how the Station battery shares power with the docked tablet while running on battery (`Get/SetBaseBatteryOutputPolicy`, `0x09` / `0x0A`):
-  - `2` — **Tablet First mode:** the base battery prioritizes charging the docked tablet so it stays topped up before undocking.
-  - `3` — **Equalize (EQ) mode:** the base and tablet batteries discharge evenly together for balanced laptop runtime.
-- **`ac_charging_policy`** (`RW`, values: `0`–`255`, *experimental*)
-  Reads/writes the EC's `ACHP` register (`Get/SetACChargingPolicy`, `0x07` / `0x08`). Unused by Lenovo's Windows Hybrid Center UI; non-zero values are unverified.
-- **`battery_output_level`** (`WO`, values: `0`–`100`, *experimental*)
-  Writes the EC's `BOPL` register (`SetBatteryOutputLevel`, `0x17`). Write-only and unused by Lenovo's Windows Hybrid Center UI; exact EC behavior is unverified.
+  Controls how the Station battery shares power with the docked tablet while running on battery (`Get/SetBaseBatteryOutputPolicy`, `0x09` / `0x0A`, EC default `3`):
+  - `2` — **Tablet First mode:** the base battery charges the docked tablet up to **99%** (resuming once below **95%**).
+  - `3` (or any value `!= 2`) — **Equalize (EQ) mode:** the base battery only outputs power to the tablet when `tablet_soc <= tablet_charge_max_level` (EC default `10%`) **and** `base_soc >= base_battery_min_level` (EC default `0%`).
+- **`base_battery_min_level`** (`RW`, values: `0`–`100`)
+  Sets the minimum Station battery percentage below which base-to-tablet charging stops in EQ mode (writes `BOPL = 0x0100 | pct` via `SetBatteryOutputLevel`, `0x17`; EC boot default is `0%`). Reading returns the last value written since module load (or `unset`).
+- **`tablet_charge_max_level`** (`RW`, values: `0`–`100`)
+  Sets the maximum tablet battery percentage to charge up to from the Station battery in EQ mode (writes `BOPL = 0x0300 | pct` via `SetBatteryOutputLevel`, `0x17`; EC boot default is `10%`). Setting this to `0` in EQ mode effectively **disables base-to-tablet charging on battery**. Reading returns the last value written since module load (or `unset`).
+- **`battery_output_level`** (`WO`, values: `0x0000`–`0xFFFF`)
+  Raw 16-bit write to `BOPL` (`SetBatteryOutputLevel`, `0x17`). Uses packed `(selector << 8) | percent` encoding: high byte `0x01`/`0x02` updates `base_battery_min_level`, high byte `0x03`/`0x04` updates `tablet_charge_max_level`; other high bytes are ignored by the EC.
+- **`ac_charging_policy`** (`RW`, values: `0`–`255`, *unused in EC firmware*)
+  Reads/writes the EC's `ACHP` register (`Get/SetACChargingPolicy`, `0x07` / `0x08`). Disassembly of `ITE8380-EC-V1.43` confirms `ACHP` is never read by the EC firmware.
+
+### Fans & Thermal
+
+- **`fan_full_speed`** (`RW`, values: `0`, `1`, default `0`)
+  Triggers the EC's dust-cleaning / full-speed fan override (`EC0.ECM1(0x59, 0x77)` ON / `0x76` OFF, toggling `0x080C15` bit 7):
+  - `1` — Forces both Station fans (Fan 1 & Fan 2) to **100% PWM** for dust cleaning or maximum cooling.
+  - `0` — Returns both fans to the automatic EC thermal curve.
+  The driver automatically resets `fan_full_speed` to `0` on suspend/hibernation, shutdown/reboot, and module unload so fans cannot remain stuck at 100%.
 
 ### Peripherals & Hotkeys
 
 - **`hybrid_camera_policy`** (`RW`, values: `0`–`255`)
   Reads/writes the EC's `ACMP` register (`Get/SetHybridCameraPolicy`, `0x0B` / `0x0C`). Note: Android firmware on tested units leaves `ACMP` at `0`.
 - **`mtp_and_acm`** (`RW`, values: `0`–`255`)
-  Reads/writes the EC's `MTPM` register (`Get/SetMTPandACM`, `0x1D` / `0x1C`), controlling whether the docked tablet exposes its USB MTP and CDC-ACM (`/dev/ttyACM0`) interfaces.
+  Reads/writes the EC's `MTPM` register (`Get/SetMTPandACM`, `0x1D` / `0x1C`), controlling whether the docked tablet exposes its USB MTP and CDC-ACM (`/dev/ttyACM0`) interfaces. The EC translates `1 → 0` (off) and `2 → 1` (on) before forwarding to Android.
 - **`smart_key_swap`** (`RW`, values: `0`–`255`)
-  Reads/writes the EC's `KSWP` register (`Get/SetSmartKeySwap`, `0x1F` / `0x1E`), controlling firmware Smart Key / mode-switch hotkey swap behavior.
+  Reads/writes the EC's `KSWP` register (`Get/SetSmartKeySwap`, `0x1F` / `0x1E`). Handled locally by the EC and forwarded over I2C (`0x88`, cmd `0xCC`, sub `0x07`) to the `ZEPHYR IT5003` keyboard/base MCU.
 
 ---
 
@@ -278,6 +300,103 @@ When switching to Android Tablet mode, the EC switches the internal eDP display 
 - On `slate_execution: 0x107`, `thinkbook_hybrid_wmi` emits a `THINKBOOK_HYBRID_EVENT=pc_mode` uevent. `99-thinkbook-hybrid.rules` triggers `thinkbook-hybrid-display-reset.service`, which runs `/usr/lib/thinkbook-hybrid/retrain-display.sh`.
 - `retrain-display.sh` waits past the EC `_QE8` handover window (~1.8 s) and polls both WMI `slate_panel_owner` and the eDP DisplayPort AUX channel (`/dev/drm_dp_aux*`) until the panel responds to Intel, then performs a DPMS off→on cycle (`kscreen-doctor` on KDE Wayland, `Mutter PowerSaveMode` on GNOME Wayland, `wlr-randr` on wlroots, `xset` on X11, or a kernel DRM `detect` probe on TTY) without suspending or locking the session.
 - After cycling DPMS, it verifies that DRM reports `connected`/`enabled`/`DPMS=On`, backlight `bl_power=0`, and DPCD power state `0x0600 == 0x01` (D0 active, PSR-safe), automatically retrying up to 3 times with progressive backoff if needed, while guarding against closed-lid/detached/tablet-owned states and restoring display power via an exit trap if interrupted.
+
+</details>
+
+---
+
+## EC Firmware & Register Reference (`ITE8380-EC-V1.43` / Compal `LB455`)
+
+Reverse-engineered from the Station's ACPI `DSDT` (`Device (WMTB)` / `EC0`) and the Compal `LB455` Embedded Controller firmware (**ITE8380**, Andes NDS32 core, `ITE8380-EC-V1.43` from BIOS `P8CN47WW`).
+
+<details>
+<summary><strong>A. <code>ECTB</code> Shared SRAM Register Map (Host <code>0xFE0B0800</code> / EC SRAM <code>0x080800</code>)</strong></summary>
+
+| Offset | EC SRAM | ACPI Field | Size | Access / Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `0x45`–`0x46` | `0x080845` | *(undocumented)* | 2×8-bit | Internal EC counter/status flags (not exposed in DSDT) |
+| `0x60` | `0x080860` | `ABTS` | 8-bit | Docked Android tablet battery percentage (`0`–`100%`), used by EC charging logic |
+| `0x61` | `0x080861` | `ATRB` | 8-bit | Android tablet remaining battery / reserved byte (unused by EC) |
+| `0x62` | `0x080862` | `ATHS` | 8-bit | Android thermal/hybrid status reported from tablet |
+| `0x63` | `0x080863` | `ACMP` | 8-bit | Hybrid camera policy (`Get/SetHybridCameraPolicy`, `0x0B`/`0x0C`) |
+| `0x64` | `0x080864` | `AACB` | 8-bit | AI camera blur setting (`Get/SetAICameraBlurSetting`, `0x0D`/`0x0E`) |
+| `0x65` | `0x080865` | `AAOP` | 8-bit | Hybrid audio policy (`Get/SetHybridAudioPolicy`, `0x0F`/`0x10`) |
+| `0x66` | `0x080866` | `ASTS` | 8-bit | Android system status reported from tablet |
+| `0x67`–`0x68` | `0x080867` | `RTNS` | 16-bit | WMI `slate_execution` event payload returned by `_WED(0x83)` (e.g. `0x0107` = PC mode, `0x0207` = Tablet mode, `0x0709` = WinHybridService ready) |
+| `0x69` | `0x080869` | `ASPL` | 8-bit | Reserved in DSDT (unused by EC) |
+| `0x6A` | `0x08086A` | `AHMS` | 8-bit | Android Hybrid Manager status (`GetHybridManagerStatus`, `0x1A`; `2` when ready) |
+| `0x6B` | `0x08086B` | `WHMS` | 8-bit | Windows Hybrid Service status (`SetWinHybridServiceStatus`, `0x1B`) |
+| `0x6C`–`0x6D` | `0x08086C` | `STBS` | 16-bit | Docked tablet battery status (`GetSlateBatteryStatus`, `0x20`): low byte = `%` (`0`–`100`), high byte = state (`0x01` charging/AC, `0x02` discharging) |
+| `0x70` | `0x080870` | `ACHP` | 8-bit | AC charging policy (`Get/SetACChargingPolicy`, `0x07`/`0x08`) — **unreferenced / dead in EC firmware** |
+| `0x71` | `0x080871` | `BOTP` | 8-bit | Base battery output policy (`Get/SetBaseBatteryOutputPolicy`, `0x09`/`0x0A`): `2` = Tablet First (charge to 99%, resume <95%); any value `!= 2` (boot default `3`) = EQ threshold mode |
+| `0x72`–`0x73` | `0x080872` | `BOPL` | 16-bit | Base/tablet EQ thresholds (`SetBatteryOutputLevel`, `0x17`): `0x01XX`/`0x02XX` → `base_min_soc` (`0x0818A0`, default `0%`); `0x03XX`/`0x04XX` → `tablet_max_soc` (`0x0818A1`, default `10%`) |
+| `0x74` | `0x080874` | `S4PO` | 1-bit | S4 / hibernation flag |
+| `0x90` | `0x080890` | *(undocumented)* | 8-bit | Internal EC bitflags (`bit 5` / `bit 6`) |
+| `0xA0` | `0x0808A0` | `WKMD` | 8-bit | Hybrid work mode (`1` = PC/Laptop, `2` = Tablet) |
+| `0xA1` | `0x0808A1` | `STCS` | 8-bit | Slate connection status (`0` = standby, `1` = detached, `2`/`3` = docked) |
+| `0xA2`–`0xA3` | `0x0808A2` | `BIDN` | 16-bit | Random base pairing ID (`GetBaseIdRN`, `0x05`) |
+| `0xA4` | `0x0808A4` | `AMIF` | 8-bit | Panel auto-switch animation flag (`Get/SetAnimationFunction`, `0x15`/`0x14`; `1` = off, `2` = on) |
+| `0xA5` | `0x0808A5` | *(undocumented)* | 8-bit | **Live cached `AndroidSmartAmpControl` state** (`1` = off, `2` = on); skipped in DSDT |
+| `0xA6` | `0x0808A6` | `GPNO` | 8-bit | Current display panel owner (`GetSlatePanelOwner`, `0x13`; `1` = PC/Linux, `2` = Android Tablet) |
+| `0xA7` | `0x0808A7` | `RESV` | 8-bit | Tablet dock/charge handshake state (`0x55`, `0x10`, `0xFF`) |
+| `0xA8` | `0x0808A8` | `MTPM` | 8-bit | USB MTP & ACM enable (`Get/SetMTPandACM`, `0x1D`/`0x1C`; EC maps `1→0`, `2→1` for Android) |
+| `0xA9` | `0x0808A9` | `KSWP` | 8-bit | Smart Key swap (`Get/SetSmartKeySwap`, `0x1F`/`0x1E`; relayed via I2C to `IT5003`) |
+| `0xAA` | `0x0808AA` | *(undocumented)* | 8-bit | Internal tablet state byte written by EC |
+| `0xB0` | `0x0808B0` | `APSF` | 8-bit | `EVTC` command busy/ack flag (cleared by EC when `0xEC` finishes) |
+| `0xB1` | `0x0808B1` | `EVTC` | 8-bit | WMI-to-EC subcommand ID triggered by `ECM1(0xEC, 1)` |
+| `0xB2`–`0xB3` | `0x0808B2` | `DATL`/`DATH` | 16-bit | Parameter low/high bytes for `EVTC` command |
+
+</details>
+
+<details>
+<summary><strong>B. <code>LENOVO_TB_G5_CTRL</code> WMI Methods (<code>0x01</code>–<code>0x20</code>) &amp; <code>EVTC</code> Codes</strong></summary>
+
+| WMI ID | Method Name | `EVTC` / Action | Notes |
+| :--- | :--- | :--- | :--- |
+| `0x01` | `GetSlateStatus` | Reads `STCS`/`PAID`/`EDPV` | `1` = detached, `2`/`3` = docked, `0` = standby |
+| `0x02` | `SetSlateHybridStatus` | `EVTC = 0x22` → Android | Forwarded over I2C (`0x30`) to tablet |
+| `0x03` | `SetSlateSleepStatus` | `EVTC = 0x23` → Android | Forwarded over I2C (`0x30`) to tablet |
+| `0x04` | `SetScreenMirrorStatus` | `EVTC = 0x24` → Android | Forwarded over I2C (`0x30`) to tablet |
+| `0x05` | `GetBaseIdRN` | Reads `BIDN` | Returns hex string of 16-bit pairing ID |
+| `0x06` | `SetBaseIdRN` | SMI `IOB2 = 0xA9` | Resets tablet/base pairing ID (**not exposed** in driver for safety) |
+| `0x07`/`0x08` | `Get`/`SetACChargingPolicy` | R/W `ACHP` (`0x70`) | Unused/dead in `ITE8380-EC-V1.43` |
+| `0x09`/`0x0A` | `Get`/`SetBaseBatteryOutputPolicy` | R/W `BOTP` (`0x71`) | `2` = Tablet First, `!= 2` (`3`) = EQ threshold mode |
+| `0x0B`/`0x0C` | `Get`/`SetHybridCameraPolicy` | Reads `ACMP` / `EVTC = 0x2C` | Forwarded to Android; reads back `0` on tested firmware |
+| `0x0D`/`0x0E` | `Get`/`SetAICameraBlurSetting` | Reads `AACB` / `EVTC = 0x2E` | Forwarded to Android; reads back `0` on tested firmware |
+| `0x0F`/`0x10` | `Get`/`SetHybridAudioPolicy` | Reads `AAOP` / `EVTC = 0x30` | Forwarded to Android |
+| `0x11` | `GetLidStatus` | Reads `EC0.LSTE` | `0xAA` = open, `0x55` = closed |
+| `0x12`/`0x13` | `Set`/`GetSlatePanelOwner` | `EVTC = 0x33` / reads `GPNO` | `1` = Linux/PC, `2` = Android Tablet |
+| `0x14`/`0x15` | `Set`/`GetAnimationFunction` | `EVTC = 0x34` / reads `AMIF` | `1` = off (recommended on Linux), `2` = Windows transition animation |
+| `0x16` | `ForceHibernate` | BIOS no-op (`Return(0)`) | Unimplemented in DSDT |
+| `0x17` | `SetBatteryOutputLevel` | Writes `BOPL` (`0x72`–`0x73`) | `0x01XX`/`0x02XX` = base min %, `0x03XX`/`0x04XX` = tablet max % |
+| `0x18` | `AndroidStreamingControl` | `EVTC = 0x37` → Android | Android-to-Windows streaming control |
+| `0x19` | `AndroidSmartAmpControl` | `EVTC = 0x3B` → `0xA5` + Android | `2` = enable tablet speakers, `1` = release/stop |
+| `0x1A` | `GetHybridManagerStatus` | Reads `AHMS` (`0x6A`) | `2` when Android Hybrid Manager is ready |
+| `0x1B` | `SetWinHybridServiceStatus` | `EVTC = 0x3F` → `WHMS` + Android | Non-zero also emits `RTNS = 0x0709` via `_QEC` |
+| `0x1C`/`0x1D` | `Set`/`GetMTPandACM` | `EVTC = 0x41` / reads `MTPM` | Translates `1→0`, `2→1` before sending to Android |
+| `0x1E`/`0x1F` | `Set`/`GetSmartKeySwap` | `EVTC = 0xFE` / reads `KSWP` | Relayed via EC I2C (`0x88`, `0xCC`, sub `0x07`) to `IT5003` MCU |
+| `0x20` | `GetSlateBatteryStatus` | Reads `STBS` (`0x6C`–`0x6D`) | Low byte = `%`, high byte = `0x01` charging / `0x02` discharging |
+
+</details>
+
+<details>
+<summary><strong>C. Station ACPI <code>EC0</code>, Hardware Fan/PWM, &amp; Internal Bus Registers</strong></summary>
+
+| Address | Space | Description |
+| :--- | :--- | :--- |
+| `0x06` (`0x080406`) | ACPI `EC0` | **Fan 1 speed (RPM ÷ 100)** — computed from tach `0x00F0181E`–`0x00F0181F` (`2156250 / ticks`, max 7000 RPM). Exposed by `thinkbook_hybrid` `hwmon` (`fan1_input`). |
+| `0xFE` (`0x0804FE`) | ACPI `EC0` | **Fan 2 speed (RPM ÷ 100)** — computed from tach `0x00F01820`–`0x00F01821`. Exposed by `thinkbook_hybrid` `hwmon` (`fan2_input`). |
+| `0xA3` (`0x0804A3`) | ACPI `EC0` | AC adapter status (`bit 7` = AC plugged in; checked before `BOTP`). |
+| `0xCE` (`0x0804CE`) | ACPI `EC0` | Base battery percentage (`RSOC`, mirrored to internal `0x08189D` for EQ mode). |
+| `0x00F01804` / `0x00F01809` | EC MMIO | ITE PWM duty-cycle registers for Fan 1 and Fan 2. |
+| `0x0818A0` / `0x0818A1` | EC SRAM | Internal EQ battery-sharing thresholds: `base_min_soc` (default `0%`) and `tablet_max_soc` (default `10%`), updated via `BOPL`. |
+| `0x080ED0`–`0x080ED2`, `0x080FFE` | EC SRAM | Standard Lenovo `VPC2004` (`ideapad_acpi`) control flags (conservation mode, rapid charge, keyboard backlight, fn-lock, camera power, always-on USB, thermal profile) — already handled natively by mainline `ideapad_acpi`. |
+| `0x080C15` (`bit 7`) | EC SRAM | **Full-speed / dust-cleaning fan override** — checked by fan PWM loop (`0x2395E` → `0x0F0DA`). Set via `EC cmd 0x59` sub `0x77` (ON) / `0x76` (OFF). |
+| `0x080500` (`bit 7`) + `0x08027A` | EC SRAM | 60-second VPC status timer (`EC cmd 0x59` sub `0xE8` starts `0x3C` = 60 s countdown; `0xE9` cancels). |
+| `0x0818E8` / `0x0818E9` | EC SRAM | Hidden `0x7F`-framed tablet I2C notifications (`reg 0x13` on lid/power state; `reg 0x15` via `EC cmd 0x59` sub `0xEB`/`0xEC`). |
+| EC Port `0x66` cmds | Host EC | `0x41 0xA1` → `"COMPAL"`, `0x52 0xA0` → `"LB455"`, `0x46` → Fan 1/2 RPM, `0x59` → Lenovo `VPC` dispatcher, `0xDF` (`0x9527`) → Hybrid debug reset, `0xEC` → `WMTB` `EVTC` dispatcher, `0xED` → `IT5003` I2C sub `0x2C`. |
+| I2C `addr 0x30` | EC → Android | 12 outbound tablet commands (`0x33`, `0x3B`, `0x3E`, `0x3F`, `0x40`, `0x55`, `0x5C`, `0x64`, `0x70`, `0xAA`, `0xAB`, plus generic `EVTC` relay) + `0x7F` frames (`0x13`, `0x15`). |
+| I2C `bus 0, addr 0x88, cmd 0xCC` | EC → `IT5003` | Base keyboard/touchpad MCU bridge: sub `0x07` (`KSWP` Smart Key swap), `0x2C` (`EC cmd 0xED`), `0x3A` (`EC cmd 0x5A`), `0x03`, `0x0A`, `0x2D`. |
 
 </details>
 

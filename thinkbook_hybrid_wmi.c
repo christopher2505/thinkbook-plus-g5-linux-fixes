@@ -13,6 +13,7 @@
 
 #include <linux/acpi.h>
 #include <linux/device.h>
+#include <linux/hwmon.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -69,6 +70,18 @@
 #define LID_STATUS_OPEN        0xAA
 #define SLATE_EXEC_PC_MODE     0x107
 
+/* EC0 ACPI EmbeddedControl RAM offsets & ECM1 commands (ITE8380-EC-V1.43) */
+#define EC_REG_FAN1_RPM_DIV100 0x06
+#define EC_REG_FAN2_RPM_DIV100 0xFE
+#define EC_ECM1_ACPI_PATH      "\\_SB.PC00.LPCB.EC0.ECM1"
+#define EC_CMD_VPC             0x59
+#define EC_VPC_FAN_FULL_OFF    0x76
+#define EC_VPC_FAN_FULL_ON     0x77
+
+/* BOPL (SetBatteryOutputLevel 0x17) high-byte selectors */
+#define BOPL_SEL_BASE_MIN_SOC  0x01
+#define BOPL_SEL_TAB_MAX_SOC   0x03
+
 #define ENABLE_DELAY_BOOT_MS   500
 #define ENABLE_DELAY_EVENT_MS  1200
 #define ENABLE_RETRY_MS        1500
@@ -81,6 +94,11 @@ struct tb_hybrid_ctrl {
 	bool auto_enable;
 	bool has_smart_amp;
 	u16 last_smart_amp;
+	bool has_base_min_soc;
+	u8 base_min_soc;
+	bool has_tablet_max_soc;
+	u8 tablet_max_soc;
+	bool fan_full_speed;
 	u8 retries_left;
 };
 
@@ -125,6 +143,48 @@ static int tb_hybrid_call(struct wmi_device *wdev, u32 method_id,
 
 	kfree(obj);
 	return ret;
+}
+
+static int tb_hybrid_ec_cmd(struct tb_hybrid_ctrl *ctrl, u8 cmd, u8 data)
+{
+	union acpi_object args[2] = {
+		{ .integer = { .type = ACPI_TYPE_INTEGER, .value = cmd } },
+		{ .integer = { .type = ACPI_TYPE_INTEGER, .value = data } },
+	};
+	struct acpi_object_list arg_list = {
+		.count = 2,
+		.pointer = args,
+	};
+	unsigned long long res = 0;
+	acpi_status status;
+
+	status = acpi_evaluate_integer(NULL, EC_ECM1_ACPI_PATH, &arg_list, &res);
+	if (ACPI_FAILURE(status)) {
+		dev_err(&ctrl->wdev->dev, "EC ECM1(0x%02x, 0x%02x) failed: %s\n",
+			cmd, data, acpi_format_exception(status));
+		return -EIO;
+	}
+	if (res != 0) {
+		dev_err(&ctrl->wdev->dev, "EC ECM1(0x%02x, 0x%02x) timed out (%llu)\n",
+			cmd, data, res);
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+static int tb_hybrid_set_fan_full_speed(struct tb_hybrid_ctrl *ctrl, bool enable)
+{
+	u8 sub = enable ? EC_VPC_FAN_FULL_ON : EC_VPC_FAN_FULL_OFF;
+	int ret;
+
+	ret = tb_hybrid_ec_cmd(ctrl, EC_CMD_VPC, sub);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(ctrl->fan_full_speed, enable);
+	dev_info(&ctrl->wdev->dev, "Fan full-speed / dust-cleaning mode %s\n",
+		 enable ? "enabled" : "disabled");
+	return 0;
 }
 
 static int tb_hybrid_set_smart_amp(struct tb_hybrid_ctrl *ctrl, u16 val)
@@ -230,6 +290,8 @@ static int tb_hybrid_pm_notify(struct notifier_block *nb,
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
+		if (READ_ONCE(ctrl->fan_full_speed))
+			tb_hybrid_set_fan_full_speed(ctrl, false);
 		tb_hybrid_release_smart_amp(ctrl);
 		break;
 	case PM_POST_SUSPEND:
@@ -465,12 +527,119 @@ static ssize_t base_battery_output_policy_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(base_battery_output_policy);
 
+static ssize_t base_battery_min_level_show(struct device *dev,
+					   struct device_attribute *attr,
+					   char *buf)
+{
+	struct tb_hybrid_ctrl *ctrl = dev_get_drvdata(dev);
+
+	if (!ctrl->has_base_min_soc)
+		return sysfs_emit(buf, "unset\n");
+	return sysfs_emit(buf, "%u\n", ctrl->base_min_soc);
+}
+
+static ssize_t base_battery_min_level_store(struct device *dev,
+					    struct device_attribute *attr,
+					    const char *buf, size_t count)
+{
+	struct tb_hybrid_ctrl *ctrl = dev_get_drvdata(dev);
+	u8 pct;
+	u16 arg;
+	u32 res = 0;
+	int ret;
+
+	ret = kstrtou8(buf, 0, &pct);
+	if (ret)
+		return ret;
+	if (pct > 100)
+		return -EINVAL;
+
+	arg = ((u16)BOPL_SEL_BASE_MIN_SOC << 8) | pct;
+	ret = tb_hybrid_call(ctrl->wdev, WMI_METHOD_SET_BATTERY_OUTPUT_LEVEL,
+			     arg, &res);
+	if (ret)
+		return ret;
+
+	ctrl->base_min_soc = pct;
+	ctrl->has_base_min_soc = true;
+	dev_info(dev, "SetBatteryOutputLevel(base_min=%u%%, raw=0x%04x) -> %u\n",
+		 pct, arg, res);
+	return count;
+}
+static DEVICE_ATTR_RW(base_battery_min_level);
+
+static ssize_t tablet_charge_max_level_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	struct tb_hybrid_ctrl *ctrl = dev_get_drvdata(dev);
+
+	if (!ctrl->has_tablet_max_soc)
+		return sysfs_emit(buf, "unset\n");
+	return sysfs_emit(buf, "%u\n", ctrl->tablet_max_soc);
+}
+
+static ssize_t tablet_charge_max_level_store(struct device *dev,
+					     struct device_attribute *attr,
+					     const char *buf, size_t count)
+{
+	struct tb_hybrid_ctrl *ctrl = dev_get_drvdata(dev);
+	u8 pct;
+	u16 arg;
+	u32 res = 0;
+	int ret;
+
+	ret = kstrtou8(buf, 0, &pct);
+	if (ret)
+		return ret;
+	if (pct > 100)
+		return -EINVAL;
+
+	arg = ((u16)BOPL_SEL_TAB_MAX_SOC << 8) | pct;
+	ret = tb_hybrid_call(ctrl->wdev, WMI_METHOD_SET_BATTERY_OUTPUT_LEVEL,
+			     arg, &res);
+	if (ret)
+		return ret;
+
+	ctrl->tablet_max_soc = pct;
+	ctrl->has_tablet_max_soc = true;
+	dev_info(dev, "SetBatteryOutputLevel(tablet_max=%u%%, raw=0x%04x) -> %u\n",
+		 pct, arg, res);
+	return count;
+}
+static DEVICE_ATTR_RW(tablet_charge_max_level);
+
 static ssize_t battery_output_level_store(struct device *dev,
 					  struct device_attribute *attr,
 					  const char *buf, size_t count)
 {
-	return tb_hybrid_u16_store(dev, WMI_METHOD_SET_BATTERY_OUTPUT_LEVEL,
-				   "SetBatteryOutputLevel", buf, count, 0, 100);
+	struct tb_hybrid_ctrl *ctrl = dev_get_drvdata(dev);
+	u16 val;
+	u8 sel, pct;
+	u32 res = 0;
+	int ret;
+
+	ret = kstrtou16(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	ret = tb_hybrid_call(ctrl->wdev, WMI_METHOD_SET_BATTERY_OUTPUT_LEVEL,
+			     val, &res);
+	if (ret)
+		return ret;
+
+	sel = val >> 8;
+	pct = val & 0xFF;
+	if ((sel == 1 || sel == 2) && pct <= 100) {
+		ctrl->base_min_soc = pct;
+		ctrl->has_base_min_soc = true;
+	} else if ((sel == 3 || sel == 4) && pct <= 100) {
+		ctrl->tablet_max_soc = pct;
+		ctrl->has_tablet_max_soc = true;
+	}
+
+	dev_info(dev, "SetBatteryOutputLevel(0x%04x) -> %u\n", val, res);
+	return count;
 }
 static DEVICE_ATTR_WO(battery_output_level);
 
@@ -521,6 +690,34 @@ static ssize_t smart_key_swap_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(smart_key_swap);
 
+static ssize_t fan_full_speed_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct tb_hybrid_ctrl *ctrl = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(ctrl->fan_full_speed) ? 1 : 0);
+}
+
+static ssize_t fan_full_speed_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct tb_hybrid_ctrl *ctrl = dev_get_drvdata(dev);
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+
+	ret = tb_hybrid_set_fan_full_speed(ctrl, val);
+	if (ret)
+		return ret;
+
+	return count;
+}
+static DEVICE_ATTR_RW(fan_full_speed);
+
 static struct attribute *tb_hybrid_attrs[] = {
 	/* Audio */
 	&dev_attr_auto_enable.attr,
@@ -536,7 +733,11 @@ static struct attribute *tb_hybrid_attrs[] = {
 	/* Power / battery policies */
 	&dev_attr_ac_charging_policy.attr,
 	&dev_attr_base_battery_output_policy.attr,
+	&dev_attr_base_battery_min_level.attr,
+	&dev_attr_tablet_charge_max_level.attr,
 	&dev_attr_battery_output_level.attr,
+	/* Thermal / fans */
+	&dev_attr_fan_full_speed.attr,
 	/* Peripherals / hotkeys */
 	&dev_attr_hybrid_camera_policy.attr,
 	&dev_attr_mtp_and_acm.attr,
@@ -545,9 +746,79 @@ static struct attribute *tb_hybrid_attrs[] = {
 };
 ATTRIBUTE_GROUPS(tb_hybrid);
 
+#if IS_REACHABLE(CONFIG_HWMON)
+static const char * const tb_hybrid_fan_labels[] = {
+	"Fan 1",
+	"Fan 2",
+};
+
+static umode_t tb_hybrid_hwmon_is_visible(const void *drvdata,
+					  enum hwmon_sensor_types type,
+					  u32 attr, int channel)
+{
+	if (type == hwmon_fan && channel >= 0 && channel < 2 &&
+	    (attr == hwmon_fan_input || attr == hwmon_fan_label))
+		return 0444;
+	return 0;
+}
+
+static int tb_hybrid_hwmon_read(struct device *dev,
+				enum hwmon_sensor_types type,
+				u32 attr, int channel, long *val)
+{
+	u8 reg, raw = 0;
+	int ret;
+
+	if (type != hwmon_fan || attr != hwmon_fan_input ||
+	    channel < 0 || channel >= 2)
+		return -EOPNOTSUPP;
+
+	reg = (channel == 0) ? EC_REG_FAN1_RPM_DIV100 : EC_REG_FAN2_RPM_DIV100;
+	ret = ec_read(reg, &raw);
+	if (ret)
+		return ret;
+
+	*val = (long)raw * 100;
+	return 0;
+}
+
+static int tb_hybrid_hwmon_read_string(struct device *dev,
+				       enum hwmon_sensor_types type,
+				       u32 attr, int channel, const char **str)
+{
+	if (type != hwmon_fan || attr != hwmon_fan_label ||
+	    channel < 0 || channel >= 2)
+		return -EOPNOTSUPP;
+
+	*str = tb_hybrid_fan_labels[channel];
+	return 0;
+}
+
+static const struct hwmon_channel_info * const tb_hybrid_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(fan,
+			   HWMON_F_INPUT | HWMON_F_LABEL,
+			   HWMON_F_INPUT | HWMON_F_LABEL),
+	NULL
+};
+
+static const struct hwmon_ops tb_hybrid_hwmon_ops = {
+	.is_visible = tb_hybrid_hwmon_is_visible,
+	.read = tb_hybrid_hwmon_read,
+	.read_string = tb_hybrid_hwmon_read_string,
+};
+
+static const struct hwmon_chip_info tb_hybrid_hwmon_chip_info = {
+	.ops = &tb_hybrid_hwmon_ops,
+	.info = tb_hybrid_hwmon_info,
+};
+#endif /* IS_REACHABLE(CONFIG_HWMON) */
+
 static int tb_hybrid_ctrl_probe(struct wmi_device *wdev, const void *context)
 {
 	struct tb_hybrid_ctrl *ctrl;
+#if IS_REACHABLE(CONFIG_HWMON)
+	struct device *hwmon_dev;
+#endif
 
 	ctrl = devm_kzalloc(&wdev->dev, sizeof(*ctrl), GFP_KERNEL);
 	if (!ctrl)
@@ -565,6 +836,18 @@ static int tb_hybrid_ctrl_probe(struct wmi_device *wdev, const void *context)
 	mutex_unlock(&tb_ctrl_lock);
 
 	register_pm_notifier(&ctrl->pm_nb);
+
+#if IS_REACHABLE(CONFIG_HWMON)
+	hwmon_dev = devm_hwmon_device_register_with_info(&wdev->dev,
+							 "thinkbook_hybrid",
+							 ctrl,
+							 &tb_hybrid_hwmon_chip_info,
+							 NULL);
+	if (IS_ERR(hwmon_dev))
+		dev_warn(&wdev->dev, "Failed to register fan hwmon device: %ld\n",
+			 PTR_ERR(hwmon_dev));
+#endif
+
 	dev_info(&wdev->dev, "Lenovo ThinkBook Plus Gen 5 Hybrid WMI bound\n");
 
 	tb_hybrid_schedule_enable(ENABLE_DELAY_BOOT_MS, ENABLE_MAX_RETRIES);
@@ -580,6 +863,8 @@ static void tb_hybrid_ctrl_shutdown(struct wmi_device *wdev)
 		tb_ctrl_dev = NULL;
 	mutex_unlock(&tb_ctrl_lock);
 
+	if (READ_ONCE(ctrl->fan_full_speed))
+		tb_hybrid_set_fan_full_speed(ctrl, false);
 	tb_hybrid_release_smart_amp(ctrl);
 }
 
@@ -594,6 +879,8 @@ static void tb_hybrid_ctrl_remove(struct wmi_device *wdev)
 		tb_ctrl_dev = NULL;
 	mutex_unlock(&tb_ctrl_lock);
 
+	if (READ_ONCE(ctrl->fan_full_speed))
+		tb_hybrid_set_fan_full_speed(ctrl, false);
 	tb_hybrid_release_smart_amp(ctrl);
 }
 
