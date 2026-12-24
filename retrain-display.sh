@@ -23,6 +23,7 @@ readonly AUX_POLL_STEPS=16         # 16 * 0.25s = 4.0s max wait for AUX handover
 readonly CMD_TIMEOUT="5s"
 
 declare -a DPMS_RESTORE_CMD=()
+DRM_RESTORE_STATUS=""
 
 log() {
     if command -v logger >/dev/null 2>&1; then
@@ -44,6 +45,11 @@ run_with_timeout() {
 }
 
 cleanup() {
+    if [[ -n "${DRM_RESTORE_STATUS}" && -w "${DRM_RESTORE_STATUS}" ]]; then
+        log "Restoring DRM connector status to detect on early exit"
+        echo detect > "${DRM_RESTORE_STATUS}" 2>/dev/null || true
+        DRM_RESTORE_STATUS=""
+    fi
     if [[ "${#DPMS_RESTORE_CMD[@]}" -gt 0 ]]; then
         log "Restoring display power on early exit"
         run_with_timeout "${CMD_TIMEOUT}" "${DPMS_RESTORE_CMD[@]}" >/dev/null 2>&1 || true
@@ -210,9 +216,11 @@ wait_for_handover() {
 }
 
 # Waits until DRM confirms the eDP pipe actually powered off or disabled
-# (up to 1.2s), followed by a short 0.3s settle before powering back on.
+# (up to max_steps * 0.1s), followed by a short 0.3s settle before restoring.
+# Returns 0 if panel actually went off/disabled, 1 if it stayed active.
 wait_for_panel_off() {
     local edp_dir="${1:-}"
+    local max_steps="${2:-12}"
     local i dpms enabled
 
     if [[ -z "${edp_dir}" ]]; then
@@ -220,7 +228,7 @@ wait_for_panel_off() {
         return 0
     fi
 
-    for ((i = 1; i <= 12; i++)); do
+    for ((i = 1; i <= max_steps; i++)); do
         dpms="$(cat "${edp_dir}/dpms" 2>/dev/null || echo "")"
         enabled="$(cat "${edp_dir}/enabled" 2>/dev/null || echo "")"
         if [[ ( -n "${dpms}" && "${dpms}" != "On" ) || "${enabled}" == "disabled" ]]; then
@@ -230,8 +238,9 @@ wait_for_panel_off() {
         sleep 0.1
     done
 
-    # Fallback settle if compositor did not update sysfs dpms/enabled
+    log "Notice: eDP did not enter Off/disabled within ${max_steps}00ms (DPMS may have been cancelled by input)"
     sleep 0.3
+    return 1
 }
 
 # Lists /run/user/<uid> directories, prioritizing active graphical logind sessions.
@@ -292,6 +301,25 @@ trigger_drm_detect() {
     fi
 }
 
+# Unstoppable fallback: forces a kernel DRM hotplug disconnect/reconnect on eDP
+# (bypasses KWin's 500ms DPMS fade animation and cannot be cancelled by input).
+cycle_drm_hotplug() {
+    local edp_dir="${1:-}"
+    local edp_name="${2:-eDP-1}"
+
+    if [[ -z "${edp_dir}" || ! -w "${edp_dir}/status" ]]; then
+        return 1
+    fi
+
+    log "Escalating: forcing kernel DRM hotplug off->detect on ${edp_name}"
+    DRM_RESTORE_STATUS="${edp_dir}/status"
+    echo off > "${edp_dir}/status" 2>/dev/null || { DRM_RESTORE_STATUS=""; return 1; }
+    wait_for_panel_off "${edp_dir}" 20 || true
+    echo detect > "${edp_dir}/status" 2>/dev/null || true
+    DRM_RESTORE_STATUS=""
+    return 0
+}
+
 cycle_dpms() {
     local edp_dir="${1:-}"
     local edp_name="${2:-eDP-1}"
@@ -321,7 +349,7 @@ cycle_dpms() {
                     kscreen-doctor --dpms on
                 )
                 log "Retraining ${edp_name} via kscreen-doctor DPMS cycle for ${user} (${wayland_disp})"
-                wait_for_panel_off "${edp_dir}"
+                wait_for_panel_off "${edp_dir}" || true
                 run_with_timeout "${CMD_TIMEOUT}" "${DPMS_RESTORE_CMD[@]}" >/dev/null 2>&1 || true
                 DPMS_RESTORE_CMD=()
                 return 0
@@ -344,7 +372,7 @@ cycle_dpms() {
                     PowerSaveMode i 0
                 )
                 log "Retraining ${edp_name} via GNOME Mutter PowerSaveMode for ${user} (${wayland_disp})"
-                wait_for_panel_off "${edp_dir}"
+                wait_for_panel_off "${edp_dir}" || true
                 run_with_timeout "${CMD_TIMEOUT}" "${DPMS_RESTORE_CMD[@]}" >/dev/null 2>&1 || true
                 DPMS_RESTORE_CMD=()
                 return 0
@@ -363,7 +391,7 @@ cycle_dpms() {
                     wlr-randr --output "${edp_name}" --on
                 )
                 log "Retraining ${edp_name} via wlr-randr for ${user} (${wayland_disp})"
-                wait_for_panel_off "${edp_dir}"
+                wait_for_panel_off "${edp_dir}" || true
                 run_with_timeout "${CMD_TIMEOUT}" "${DPMS_RESTORE_CMD[@]}" >/dev/null 2>&1 || true
                 DPMS_RESTORE_CMD=()
                 return 0
@@ -388,7 +416,7 @@ cycle_dpms() {
                     "${xenv[@]}" xset dpms force on
                 )
                 log "Retraining ${edp_name} via xset DPMS cycle for ${user} (${disp})"
-                wait_for_panel_off "${edp_dir}"
+                wait_for_panel_off "${edp_dir}" || true
                 run_with_timeout "${CMD_TIMEOUT}" "${DPMS_RESTORE_CMD[@]}" >/dev/null 2>&1 || true
                 DPMS_RESTORE_CMD=()
                 return 0
@@ -416,7 +444,7 @@ verify_display_active() {
     local aux_dev="${2:-}"
     local i reason status enabled dpms bl_file bl_power state rev pwr rc
 
-    for ((i = 1; i <= 6; i++)); do
+    for ((i = 1; i <= 10; i++)); do
         reason=""
 
         if [[ -n "${edp_dir}" ]]; then
@@ -494,14 +522,17 @@ main() {
     for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
         should_proceed "${wmi_dir}" || exit 0
 
-        if [[ "${attempt}" -gt 1 ]]; then
-            # Non-destructive connector re-probe before retrying DPMS cycle
-            trigger_drm_detect "${edp_dir}"
+        if [[ "${attempt}" -eq 1 ]]; then
+            if cycle_dpms "${edp_dir}" "${edp_name}" && verify_display_active "${edp_dir}" "${aux_dev}"; then
+                exit 0
+            fi
+        else
+            # Escalate to kernel DRM hotplug off->detect if DPMS failed (e.g., KWin
+            # cancelled DPMS Off due to keyboard/touchpad activity during fade-out).
             wait_for_aux_ready "${aux_dev}" "${wmi_dir}" || exit 0
-        fi
-
-        if cycle_dpms "${edp_dir}" "${edp_name}" && verify_display_active "${edp_dir}" "${aux_dev}"; then
-            exit 0
+            if cycle_drm_hotplug "${edp_dir}" "${edp_name}" && verify_display_active "${edp_dir}" "${aux_dev}"; then
+                exit 0
+            fi
         fi
 
         if [[ "${attempt}" -lt "${MAX_ATTEMPTS}" ]]; then
