@@ -28,6 +28,7 @@ Volume control (PipeWire / WirePlumber / PulseAudio) controls **both** the Stati
 - [Verify It's Working](#verify-its-working)
 - [Using the Guided CLI (`thinkbook-hybrid`)](#using-the-guided-cli-thinkbook-hybrid)
 - [Camera Tips (Tablet Back Camera & IR Face Unlock)](#camera-tips-tablet-back-camera--ir-face-unlock)
+- [Android Tablet Standby Battery Tips (Optional ADB Tweaks)](#android-tablet-standby-battery-tips-optional-adb-tweaks)
 - [Troubleshooting](#troubleshooting)
 - [Uninstall](#uninstall)
 - [WMI Sysfs Controls & Fan Telemetry](#wmi-sysfs-controls--fan-telemetry)
@@ -159,6 +160,62 @@ These work with mainline Linux drivers (no extra module required), but have two 
   ```text
   /dev/v4l/by-path/pci-0000:00:14.0-usb-0:8:1.2-video-index0
   ```
+
+---
+
+## Android Tablet Standby Battery Tips (Optional ADB Tweaks)
+
+If you rarely use the Android side and want to minimize multi-day standby drain on the docked tablet without powering it off every time:
+
+- **What drains the tablet battery:**
+  - *While Linux is running unplugged:* the 14" OLED panel is powered by the tablet battery (unless the base is sharing power via `tablet-first` or `eq` thresholds), and the active USB connection (`a600000.ssusb`) keeps the Snapdragon SoC awake.
+  - *While the laptop is off/suspended:* the tablet enters real Android Deep Sleep. Enabling **Airplane / Flight Mode** + **Battery Saver** (or open-source [SaverTuner](https://f-droid.org/packages/s1m.savertuner/) from F-Droid) brings docked overnight drain down to **~0.5–0.6%/hour** (~7 days standby), close to the hardware floor set by periodic EC I2C wakeups (`hybrid_ec_i2c`).
+
+The following optional `adb` tweaks (via USB or Wireless Debugging) are **100% reversible** and further trim background wakeups and telemetry:
+
+<details>
+<summary><strong>Optional ADB standby optimization commands (click to expand)</strong></summary>
+
+#### 1. Disable background Wi-Fi & BLE scanning
+```bash
+adb shell settings put global wifi_scan_always_enabled 0
+adb shell settings put global ble_scan_always_enabled 0
+# Undo: replace 0 with 1
+```
+
+#### 2. Enter Deep Doze faster & space out maintenance windows
+Skips stationary motion checks (`DeviceIdleController.motion`) and lengthens intervals between idle maintenance windows:
+```bash
+adb shell settings put global device_idle_constants "light_after_inactive_to=0,inactive_to=30000,sensing_to=0,locating_to=0,motion_inactive_to=0,idle_after_inactive_to=0,idle_pending_to=30000,max_idle_pending_to=60000,idle_to=3600000,max_idle_to=21600000"
+# Undo:
+adb shell settings delete global device_idle_constants
+```
+
+#### 3. Disable unnecessary Lenovo telemetry & Google background bloat
+`pm disable-user --user 0` does not uninstall anything and can be undone anytime with `adb shell pm enable <package>`:
+```bash
+# Lenovo telemetry, push notifications & promos
+adb shell pm disable-user --user 0 com.lenovo.ue.device
+adb shell pm disable-user --user 0 com.lenovo.lsf.device
+adb shell pm disable-user --user 0 com.lenovo.rt
+adb shell pm disable-user --user 0 com.tblenovo.lenovowhatsnew
+adb shell pm disable-user --user 0 com.tblenovo.tabpushout
+
+# Google Entertainment Space & unused background services
+adb shell pm disable-user --user 0 com.google.android.apps.mediahome.launcher
+adb shell pm disable-user --user 0 com.google.android.apps.wellbeing
+adb shell pm disable-user --user 0 com.google.android.apps.safetyhub
+adb shell pm disable-user --user 0 com.google.android.videos
+adb shell pm disable-user --user 0 com.google.android.apps.tachyon
+```
+
+> **Do NOT disable:** `com.lenovo.hybridmanager`, `com.lenovo.hybrid.usbmonitor`, `com.lenovo.hybrid.folder`, `com.zui.launcher`, `com.zui.pp`, `com.zui.udevice` (or `com.lenovo.penservice` if you use a stylus).
+
+
+#### 4. Turn off Wireless Debugging when finished
+Disable **Wireless debugging** in Android Developer Options once you're done so `adbd` does not idle in the background.
+
+</details>
 
 ---
 
