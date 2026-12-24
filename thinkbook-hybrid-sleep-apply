@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Re-apply saved /etc/thinkbook-hybrid.conf settings after suspend/hibernation.
+case "${1:-}" in
+    post)
+        [[ -r /etc/thinkbook-hybrid.conf ]] || exit 0
+        PATH="/usr/local/bin:/usr/bin:/bin"
+        if command -v thinkbook-hybrid >/dev/null 2>&1; then
+            thinkbook-hybrid apply --quiet || true
+        fi
+        ;;
+esac

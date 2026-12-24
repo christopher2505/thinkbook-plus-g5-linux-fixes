@@ -10,6 +10,21 @@ import time
 
 WMI_GUID_PREFIX = "E8FFBD48-5673-1B2D-816F-C01E972A130E"
 WMI_SYSFS_GLOB = f"/sys/bus/wmi/devices/{WMI_GUID_PREFIX}*"
+CONFIG_PATH = "/etc/thinkbook-hybrid.conf"
+
+# Persistent sysfs attributes (applied in this order on boot/resume).
+# Dangerous one-shot attributes (slate_panel_owner, fan_full_speed) are excluded.
+PERSISTABLE_ATTRS = {
+    "auto_enable": (0, 1),
+    "base_battery_output_policy": (0, 255),
+    "base_battery_min_level": (0, 100),
+    "tablet_charge_max_level": (0, 100),
+    "hybrid_audio_policy": (0, 255),
+    "hybrid_camera_policy": (0, 255),
+    "mtp_and_acm": (0, 255),
+    "smart_key_swap": (0, 255),
+    "animation_function": (0, 2),
+}
 
 SLATE_STATUS_MAP = {
     "0": "Docked / Standby (0)",
@@ -33,6 +48,7 @@ SLATE_BATT_STATE_MAP = {
     0x01: "Charging / AC",
     0x02: "Discharging",
     0x03: "Full",
+    0xFF: "Unknown / Idle",
 }
 
 
@@ -147,6 +163,172 @@ def fmt_threshold(raw, default_pct):
     return f"{raw}%"
 
 
+def load_config(path=CONFIG_PATH):
+    cfg = {}
+    if not os.path.exists(path):
+        return cfg
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for lineno, raw_line in enumerate(f, 1):
+                line = raw_line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if "=" not in line:
+                    print(f"Warning: ignoring malformed line {lineno} in {path}", file=sys.stderr)
+                    continue
+                key, val_s = [p.strip() for p in line.split("=", 1)]
+                if key not in PERSISTABLE_ATTRS:
+                    print(f"Warning: ignoring unknown/non-persistent key '{key}' in {path}", file=sys.stderr)
+                    continue
+                lo, hi = PERSISTABLE_ATTRS[key]
+                try:
+                    val = int(val_s, 0)
+                except ValueError:
+                    print(f"Warning: ignoring invalid integer for '{key}' in {path}", file=sys.stderr)
+                    continue
+                if not (lo <= val <= hi):
+                    print(f"Warning: ignoring out-of-range value {val} for '{key}' ({lo}-{hi}) in {path}", file=sys.stderr)
+                    continue
+                cfg[key] = val
+    except OSError as exc:
+        print(f"Warning: could not read {path}: {exc.strerror}", file=sys.stderr)
+    return cfg
+
+
+def write_config_file(cfg, path=CONFIG_PATH):
+    lines = [
+        "# Persistent settings for Lenovo ThinkBook Plus Gen 5 Hybrid (thinkbook-hybrid)",
+        "# Automatically applied on boot, driver bind, and resume from suspend/hibernation.",
+        "# Edit manually or manage via: thinkbook-hybrid save | config | apply | reset-config",
+        "",
+    ]
+    for key in PERSISTABLE_ATTRS:
+        if key in cfg:
+            lines.append(f"{key}={cfg[key]}")
+    payload = "\n".join(lines) + "\n"
+
+    parent = os.path.dirname(path) or "."
+    can_write = (os.path.exists(path) and os.access(path, os.W_OK)) or (
+        not os.path.exists(path) and os.access(parent, os.W_OK)
+    )
+    if can_write:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(payload)
+            return True
+        except OSError as exc:
+            print(f"Error writing {path}: {exc.strerror}", file=sys.stderr)
+            return False
+
+    try:
+        proc = subprocess.run(
+            ["sudo", "tee", path],
+            input=payload,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            check=False,
+        )
+        if proc.returncode != 0:
+            print(f"Error: failed to write {path} (exit {proc.returncode}).", file=sys.stderr)
+            return False
+        return True
+    except FileNotFoundError:
+        print("Error: root privileges required and 'sudo' was not found.", file=sys.stderr)
+        return False
+
+
+def remove_config_file(path=CONFIG_PATH):
+    if not os.path.exists(path):
+        print(f"No saved config found at {path}.")
+        return False
+    try:
+        os.remove(path)
+        return True
+    except PermissionError:
+        pass
+    except OSError as exc:
+        print(f"Error removing {path}: {exc.strerror}", file=sys.stderr)
+        return False
+
+    try:
+        proc = subprocess.run(["sudo", "rm", "-f", path], check=False)
+        if proc.returncode != 0:
+            print(f"Error: failed to remove {path} (exit {proc.returncode}).", file=sys.stderr)
+            return False
+        return True
+    except FileNotFoundError:
+        print("Error: root privileges required and 'sudo' was not found.", file=sys.stderr)
+        return False
+
+
+def update_saved_settings(updates, path=CONFIG_PATH):
+    cfg = load_config(path)
+    for key, val in updates.items():
+        if key in PERSISTABLE_ATTRS:
+            cfg[key] = int(val)
+    return write_config_file(cfg, path)
+
+
+def save_current_settings(wmi_dir, path=CONFIG_PATH):
+    existing = load_config(path)
+    cfg = {}
+    for key, (lo, hi) in PERSISTABLE_ATTRS.items():
+        raw = read_attr(wmi_dir, key)
+        if raw is None or raw.startswith("<error:"):
+            if key in existing:
+                cfg[key] = existing[key]
+            continue
+        if raw == "unset":
+            if key in existing:
+                cfg[key] = existing[key]
+            continue
+        try:
+            val = int(raw, 0)
+        except ValueError:
+            continue
+        if lo <= val <= hi:
+            cfg[key] = val
+    return write_config_file(cfg, path), cfg
+
+
+def apply_saved_settings(wmi_dir, path=CONFIG_PATH, quiet=False):
+    if not os.path.exists(path):
+        if not quiet:
+            print(f"No saved config found at {path}.")
+        return True
+    cfg = load_config(path)
+    if not cfg:
+        if not quiet:
+            print(f"No settings configured in {path}.")
+        return True
+    ok = True
+    applied = 0
+    for key in PERSISTABLE_ATTRS:
+        if key not in cfg:
+            continue
+        if write_attr(wmi_dir, key, cfg[key]):
+            applied += 1
+        else:
+            ok = False
+    if not quiet:
+        print(f"Applied {applied}/{len(cfg)} saved setting(s) from {path}.")
+    return ok
+
+
+def print_config(path=CONFIG_PATH):
+    if not os.path.exists(path):
+        print(f"\nNo saved config file at {path} (EC/driver defaults are used on boot).")
+        return
+    cfg = load_config(path)
+    print(f"\n=== Saved Config ({path}) ===")
+    if not cfg:
+        print("  (empty — no active settings)")
+        return
+    for key in PERSISTABLE_ATTRS:
+        if key in cfg:
+            print(f"  {key} = {cfg[key]}")
+
+
 def print_status(wmi_dir):
     slate_status = read_attr(wmi_dir, "slate_status")
     panel_owner = read_attr(wmi_dir, "slate_panel_owner")
@@ -201,6 +383,11 @@ def print_status(wmi_dir):
     print(f"  USB MTP & ACM:          {fmt_val(mtp)}")
     print(f"  Smart Key swap:         {fmt_val(skey)}")
     print(f"  Panel auto-switch:      {fmt_val(anim)}")
+    saved_cfg = load_config()
+    if os.path.exists(CONFIG_PATH):
+        print(f"  Saved config:           {CONFIG_PATH} ({len(saved_cfg)} setting(s))")
+    else:
+        print(f"  Saved config:           none (run 'thinkbook-hybrid save' to persist)")
 
 
 def prompt_choice(prompt, valid):
@@ -374,6 +561,26 @@ def menu_advanced(wmi_dir):
             return
 
 
+def menu_persistence(wmi_dir):
+    print_config()
+    print("\n--- Persistence Across Reboots ---")
+    print("  1) Save current live settings to /etc/thinkbook-hybrid.conf")
+    print("  2) Apply saved settings now")
+    print("  3) Clear saved config (revert to EC/driver defaults on next boot)")
+    print("  0) Back")
+    c = prompt_choice("Select [0-3]: ", ["0", "1", "2", "3"])
+    if c == "1":
+        ok, cfg = save_current_settings(wmi_dir)
+        if ok:
+            print(f"Saved {len(cfg)} setting(s) to {CONFIG_PATH}.")
+    elif c == "2":
+        apply_saved_settings(wmi_dir)
+    elif c == "3":
+        confirm = prompt_choice(f"Remove {CONFIG_PATH}? [y/N]: ", ["y", "n", ""])
+        if confirm == "y" and remove_config_file():
+            print(f"Removed {CONFIG_PATH}.")
+
+
 def interactive_loop(wmi_dir):
     while True:
         print_status(wmi_dir)
@@ -383,9 +590,10 @@ def interactive_loop(wmi_dir):
         print("  3) Fans (Dust-Cleaning Full-Speed Boost)")
         print("  4) Switch Display to Android Tablet Mode")
         print("  5) Advanced WMI Settings (Camera, MTP/ACM, Smart Key, Raw BOPL)")
+        print("  6) Persistence (/etc/thinkbook-hybrid.conf — save / apply / clear)")
         print("  r) Refresh status")
         print("  q) Quit")
-        c = prompt_choice("Select [1-5, r, q]: ", ["1", "2", "3", "4", "5", "r", "q"])
+        c = prompt_choice("Select [1-6, r, q]: ", ["1", "2", "3", "4", "5", "6", "r", "q"])
         if c in (None, "q"):
             return 0
         if c == "r":
@@ -400,6 +608,8 @@ def interactive_loop(wmi_dir):
             menu_tablet_switch(wmi_dir)
         elif c == "5":
             menu_advanced(wmi_dir)
+        elif c == "6":
+            menu_persistence(wmi_dir)
 
 
 def main():
@@ -413,6 +623,7 @@ def main():
 
     p_spk = sub.add_parser("speakers", help="Control docked tablet speakers")
     p_spk.add_argument("action", choices=["on", "off", "auto-on", "auto-off"])
+    p_spk.add_argument("--save", action="store_true", help="Also save auto-on/auto-off to /etc/thinkbook-hybrid.conf")
 
     p_bat = sub.add_parser("battery", help="Configure battery sharing mode and thresholds")
     p_bat.add_argument(
@@ -424,6 +635,7 @@ def main():
         nargs="?",
         help="Percentage (0-100) for base-min/tablet-max, or raw u16 (e.g. 0x0300) for level",
     )
+    p_bat.add_argument("--save", action="store_true", help="Also save to /etc/thinkbook-hybrid.conf")
 
     p_fan = sub.add_parser("fan", help="Control Station dust-cleaning / full-speed fan boost")
     p_fan.add_argument("action", choices=["dust-clean", "full", "auto"])
@@ -439,10 +651,30 @@ def main():
     p_tab.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
 
     p_set = sub.add_parser("set", help="Set a raw sysfs WMI attribute")
-    p_set.add_argument("attr", help="Sysfs attribute name (e.g. ac_charging_policy)")
+    p_set.add_argument("attr", help="Sysfs attribute name (e.g. smart_key_swap)")
     p_set.add_argument("value", help="Integer value to write")
+    p_set.add_argument("--save", action="store_true", help="Also save to /etc/thinkbook-hybrid.conf")
+
+    sub.add_parser("config", help="Show saved persistent settings (/etc/thinkbook-hybrid.conf)")
+    sub.add_parser("save", help="Save current live settings to /etc/thinkbook-hybrid.conf")
+    p_apply = sub.add_parser("apply", help="Apply saved settings from /etc/thinkbook-hybrid.conf")
+    p_apply.add_argument("-q", "--quiet", action="store_true", help="Suppress informational output")
+    sub.add_parser("reset-config", help="Remove /etc/thinkbook-hybrid.conf")
 
     args = parser.parse_args()
+
+    if args.cmd == "config":
+        print_config()
+        return 0
+
+    if args.cmd == "reset-config":
+        if not os.path.exists(CONFIG_PATH):
+            print(f"No saved config found at {CONFIG_PATH}.")
+            return 0
+        if remove_config_file():
+            print(f"Cleared saved config ({CONFIG_PATH}).")
+            return 0
+        return 1
 
     wmi_dir = find_wmi_dir()
     if not wmi_dir:
@@ -460,6 +692,16 @@ def main():
         print_status(wmi_dir)
         return 0
 
+    if args.cmd == "save":
+        ok, cfg = save_current_settings(wmi_dir)
+        if ok:
+            print(f"Saved {len(cfg)} setting(s) to {CONFIG_PATH}.")
+            return 0
+        return 1
+
+    if args.cmd == "apply":
+        return 0 if apply_saved_settings(wmi_dir, quiet=args.quiet) else 1
+
     if args.cmd == "speakers":
         mapping = {
             "on": ("android_smart_amp", 2, "Tablet speakers enabled."),
@@ -468,22 +710,35 @@ def main():
             "auto-off": ("auto_enable", 0, "Automatic tablet speaker re-enable OFF."),
         }
         attr, val, msg = mapping[args.action]
-        if write_attr(wmi_dir, attr, val):
-            print(msg)
-            return 0
-        return 1
+        if not write_attr(wmi_dir, attr, val):
+            return 1
+        print(msg)
+        if args.save:
+            if attr in PERSISTABLE_ATTRS:
+                if not update_saved_settings({attr: val}):
+                    return 1
+                print(f"Saved {attr}={val} to {CONFIG_PATH}.")
+            else:
+                print(f"Note: '{args.action}' is a one-shot action; use 'auto-on'/'auto-off --save' to persist.", file=sys.stderr)
+        return 0
 
     if args.cmd == "battery":
+        saved_updates = {}
         if args.mode == "tablet-first":
-            return 0 if write_attr(wmi_dir, "base_battery_output_policy", 2) else 1
-        if args.mode == "eq":
-            return 0 if write_attr(wmi_dir, "base_battery_output_policy", 3) else 1
-        if args.mode == "no-charge":
+            ok = write_attr(wmi_dir, "base_battery_output_policy", 2)
+            saved_updates = {"base_battery_output_policy": 2}
+        elif args.mode == "eq":
+            ok = write_attr(wmi_dir, "base_battery_output_policy", 3)
+            saved_updates = {"base_battery_output_policy": 3}
+        elif args.mode == "no-charge":
             ok = write_attr(wmi_dir, "base_battery_output_policy", 3) and write_attr(
                 wmi_dir, "tablet_charge_max_level", 0
             )
-            return 0 if ok else 1
-        if args.mode in ("base-min", "tablet-max"):
+            saved_updates = {
+                "base_battery_output_policy": 3,
+                "tablet_charge_max_level": 0,
+            }
+        elif args.mode in ("base-min", "tablet-max"):
             try:
                 val = int(args.value, 0) if args.value is not None else -1
             except ValueError:
@@ -492,8 +747,9 @@ def main():
                 print(f"Error: 'battery {args.mode}' requires a percentage between 0 and 100.", file=sys.stderr)
                 return 2
             attr = "base_battery_min_level" if args.mode == "base-min" else "tablet_charge_max_level"
-            return 0 if write_attr(wmi_dir, attr, val) else 1
-        if args.mode == "level":
+            ok = write_attr(wmi_dir, attr, val)
+            saved_updates = {attr: val}
+        elif args.mode == "level":
             try:
                 val = int(args.value, 0) if args.value is not None else -1
             except ValueError:
@@ -501,7 +757,22 @@ def main():
             if not (0 <= val <= 0xFFFF):
                 print("Error: 'battery level' requires a 16-bit integer (e.g. 0x0114 or 0x0332).", file=sys.stderr)
                 return 2
-            return 0 if write_attr(wmi_dir, "battery_output_level", val) else 1
+            ok = write_attr(wmi_dir, "battery_output_level", val)
+            sel, pct = (val >> 8) & 0xFF, val & 0xFF
+            if sel in (1, 2) and pct <= 100:
+                saved_updates = {"base_battery_min_level": pct}
+            elif sel in (3, 4) and pct <= 100:
+                saved_updates = {"tablet_charge_max_level": pct}
+        else:
+            ok = False
+
+        if not ok:
+            return 1
+        if args.save and saved_updates:
+            if not update_saved_settings(saved_updates):
+                return 1
+            print(f"Saved to {CONFIG_PATH}.")
+        return 0
 
     if args.cmd == "fan":
         if args.action == "dust-clean":
@@ -529,7 +800,21 @@ def main():
         return 0 if write_attr(wmi_dir, "slate_panel_owner", 2) else 1
 
     if args.cmd == "set":
-        return 0 if write_attr(wmi_dir, args.attr, args.value) else 1
+        if not write_attr(wmi_dir, args.attr, args.value):
+            return 1
+        if args.save:
+            if args.attr in PERSISTABLE_ATTRS:
+                try:
+                    val = int(args.value, 0)
+                except ValueError:
+                    print(f"Error: cannot save non-integer value '{args.value}'.", file=sys.stderr)
+                    return 1
+                if not update_saved_settings({args.attr: val}):
+                    return 1
+                print(f"Saved {args.attr}={val} to {CONFIG_PATH}.")
+            else:
+                print(f"Note: '{args.attr}' is not a persistable setting.", file=sys.stderr)
+        return 0
 
     return 0
 

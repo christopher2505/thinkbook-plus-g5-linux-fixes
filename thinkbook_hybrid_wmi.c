@@ -6,6 +6,10 @@
  * WMTB event GUIDs to:
  *  - Automatically enable the docked Android Hybrid Tab speakers via
  *    AndroidSmartAmpControl(2) on boot, resume, lid open, and mode switch.
+ *  - Expose the docked Android Hybrid Tab battery as a native Linux
+ *    power_supply device (UPower / desktop battery widget integration).
+ *  - Expose dual Station fan RPM telemetry via hwmon and dust-cleaning
+ *    full-speed fan boost via EC VPC commands.
  *  - Expose sysfs telemetry and controls for tablet status, battery/charging
  *    policies, display owner switching, camera policy, USB MTP/ACM, and
  *    Smart Key swap.
@@ -18,6 +22,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/power_supply.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
@@ -89,6 +94,9 @@
 
 struct tb_hybrid_ctrl {
 	struct wmi_device *wdev;
+#if IS_REACHABLE(CONFIG_POWER_SUPPLY)
+	struct power_supply *tablet_psy;
+#endif
 	struct delayed_work enable_work;
 	struct notifier_block pm_nb;
 	bool auto_enable;
@@ -281,6 +289,16 @@ static void tb_hybrid_release_smart_amp(struct tb_hybrid_ctrl *ctrl)
 	tb_hybrid_set_smart_amp(ctrl, SMART_AMP_STOP);
 }
 
+static void tb_hybrid_notify_battery(void)
+{
+#if IS_REACHABLE(CONFIG_POWER_SUPPLY)
+	mutex_lock(&tb_ctrl_lock);
+	if (tb_ctrl_dev && tb_ctrl_dev->tablet_psy)
+		power_supply_changed(tb_ctrl_dev->tablet_psy);
+	mutex_unlock(&tb_ctrl_lock);
+#endif
+}
+
 static int tb_hybrid_pm_notify(struct notifier_block *nb,
 			       unsigned long action, void *data)
 {
@@ -296,6 +314,7 @@ static int tb_hybrid_pm_notify(struct notifier_block *nb,
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
+		tb_hybrid_notify_battery();
 		tb_hybrid_schedule_enable(ENABLE_DELAY_EVENT_MS, ENABLE_MAX_RETRIES);
 		break;
 	}
@@ -813,11 +832,163 @@ static const struct hwmon_chip_info tb_hybrid_hwmon_chip_info = {
 };
 #endif /* IS_REACHABLE(CONFIG_HWMON) */
 
+#if IS_REACHABLE(CONFIG_POWER_SUPPLY)
+static const enum power_supply_property tb_hybrid_batt_props[] = {
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+	POWER_SUPPLY_PROP_SCOPE,
+	POWER_SUPPLY_PROP_MODEL_NAME,
+	POWER_SUPPLY_PROP_MANUFACTURER,
+};
+
+static int tb_hybrid_read_tablet_battery(struct tb_hybrid_ctrl *ctrl,
+					 bool *present, u8 *pct, u8 *state)
+{
+	u32 slate_status = 0, raw = 0;
+	u8 p;
+	int ret;
+
+	ret = tb_hybrid_call(ctrl->wdev, WMI_METHOD_GET_SLATE_STATUS,
+			     0, &slate_status);
+	if (ret)
+		return ret;
+
+	if (slate_status == SLATE_STATUS_DETACHED) {
+		*present = false;
+		return 0;
+	}
+
+	ret = tb_hybrid_call(ctrl->wdev, WMI_METHOD_GET_SLATE_BATTERY_STATUS,
+			     0, &raw);
+	if (ret)
+		return ret;
+
+	p = raw & 0xFF;
+	if (raw == 0x00FF || raw == 0xFFFF || p > 100) {
+		*present = false;
+		return 0;
+	}
+
+	*present = true;
+	*pct = p;
+	*state = (raw >> 8) & 0xFF;
+	return 0;
+}
+
+static int tb_hybrid_batt_get_property(struct power_supply *psy,
+				       enum power_supply_property psp,
+				       union power_supply_propval *val)
+{
+	struct tb_hybrid_ctrl *ctrl = power_supply_get_drvdata(psy);
+	bool present = false;
+	u8 pct = 0, state = 0;
+	int ret;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_SCOPE:
+		val->intval = POWER_SUPPLY_SCOPE_DEVICE;
+		return 0;
+	case POWER_SUPPLY_PROP_MODEL_NAME:
+		val->strval = "ThinkBook Plus G5 Hybrid Tab";
+		return 0;
+	case POWER_SUPPLY_PROP_MANUFACTURER:
+		val->strval = "Lenovo";
+		return 0;
+	case POWER_SUPPLY_PROP_PRESENT:
+	case POWER_SUPPLY_PROP_STATUS:
+	case POWER_SUPPLY_PROP_CAPACITY:
+	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	ret = tb_hybrid_read_tablet_battery(ctrl, &present, &pct, &state);
+	if (ret)
+		return ret;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = present ? 1 : 0;
+		return 0;
+	case POWER_SUPPLY_PROP_CAPACITY:
+		if (!present)
+			return -ENODATA;
+		val->intval = pct;
+		return 0;
+	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+		if (!present) {
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_UNKNOWN;
+		} else if (pct >= 98) {
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
+		} else if (pct >= 70) {
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_HIGH;
+		} else if (pct >= 30) {
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
+		} else if (pct >= 10) {
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
+		} else {
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
+		}
+		return 0;
+	case POWER_SUPPLY_PROP_STATUS:
+		if (!present) {
+			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+			return 0;
+		}
+		switch (state) {
+		case 0x01:
+			val->intval = (pct >= 100) ?
+				      POWER_SUPPLY_STATUS_FULL :
+				      POWER_SUPPLY_STATUS_CHARGING;
+			break;
+		case 0x02:
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+			break;
+		case 0x03:
+			val->intval = POWER_SUPPLY_STATUS_FULL;
+			break;
+		case 0x00:
+		case 0xFF:
+			/*
+			 * On a cold boot on battery (before AC is connected),
+			 * the EC skips updating STBS high byte when Android
+			 * sends 0, leaving its 0xFF init value while the
+			 * tablet is running on its own battery.
+			 */
+			val->intval = (pct >= 100) ?
+				      POWER_SUPPLY_STATUS_FULL :
+				      POWER_SUPPLY_STATUS_DISCHARGING;
+			break;
+		default:
+			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+			break;
+		}
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct power_supply_desc tb_hybrid_batt_desc = {
+	.name = "thinkbook_hybrid_tablet",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = tb_hybrid_batt_props,
+	.num_properties = ARRAY_SIZE(tb_hybrid_batt_props),
+	.get_property = tb_hybrid_batt_get_property,
+};
+#endif /* IS_REACHABLE(CONFIG_POWER_SUPPLY) */
+
 static int tb_hybrid_ctrl_probe(struct wmi_device *wdev, const void *context)
 {
 	struct tb_hybrid_ctrl *ctrl;
 #if IS_REACHABLE(CONFIG_HWMON)
 	struct device *hwmon_dev;
+#endif
+#if IS_REACHABLE(CONFIG_POWER_SUPPLY)
+	struct power_supply_config psy_cfg = {};
 #endif
 
 	ctrl = devm_kzalloc(&wdev->dev, sizeof(*ctrl), GFP_KERNEL);
@@ -846,6 +1017,19 @@ static int tb_hybrid_ctrl_probe(struct wmi_device *wdev, const void *context)
 	if (IS_ERR(hwmon_dev))
 		dev_warn(&wdev->dev, "Failed to register fan hwmon device: %ld\n",
 			 PTR_ERR(hwmon_dev));
+#endif
+
+#if IS_REACHABLE(CONFIG_POWER_SUPPLY)
+	psy_cfg.drv_data = ctrl;
+	ctrl->tablet_psy = devm_power_supply_register(&wdev->dev,
+						      &tb_hybrid_batt_desc,
+						      &psy_cfg);
+	if (IS_ERR(ctrl->tablet_psy)) {
+		dev_warn(&wdev->dev,
+			 "Failed to register tablet power_supply: %ld\n",
+			 PTR_ERR(ctrl->tablet_psy));
+		ctrl->tablet_psy = NULL;
+	}
 #endif
 
 	dev_info(&wdev->dev, "Lenovo ThinkBook Plus Gen 5 Hybrid WMI bound\n");
@@ -923,6 +1107,11 @@ static void tb_hybrid_handle_event(struct wmi_device *wdev, u64 val)
 
 		kobject_uevent_env(&wdev->dev.kobj, KOBJ_CHANGE, envp);
 	}
+
+	/* Refresh UPower/power_supply state on dock/undock or mode change */
+	if (event_name && (!strcmp(event_name, "slate_status_change") ||
+			   !strcmp(event_name, "slate_execution")))
+		tb_hybrid_notify_battery();
 
 	/* 0x55 on lid_change means lid closed (0xaa = lid open) */
 	if (event_name && !strcmp(event_name, "lid_change") && val == LID_STATUS_CLOSED)

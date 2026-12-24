@@ -102,7 +102,7 @@ find_edp_aux() {
 find_wmi_dir() {
     local d
     for d in /sys/bus/wmi/devices/E8FFBD48-5673-1B2D-816F-C01E972A130E*; do
-        [[ -d "${d}" ]] && { echo "${d}"; return 0; }
+        [[ -d "${d}" && -r "${d}/slate_panel_owner" ]] && { echo "${d}"; return 0; }
     done
     return 1
 }

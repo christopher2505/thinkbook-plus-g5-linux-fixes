@@ -6,7 +6,7 @@
 
 Complete native Linux fix for the **Lenovo ThinkBook Plus Gen 5 Hybrid** (**ThinkBook Plus G5 Hybrid**, model **`21N9`**, 14" Intel Core Ultra Meteor Lake-P Station + detachable Android Hybrid Tab, audio subsystem ID **`17aa:38fd`**).
 
-Fixes **no sound on base speakers**, **silent docked tablet speakers**, **black screen & popup when switching back from Android Tablet mode**, and exposes native Linux **WMI hardware controls & dual-fan RPM `hwmon` telemetry** (tablet battery %, custom battery-sharing thresholds, software Tablet switch, Fan 1/2 RPM) via DKMS and a guided CLI.
+Fixes **no sound on base speakers**, **silent docked tablet speakers**, **black screen & popup when switching back from Android Tablet mode**, and exposes native Linux **tablet battery (`power_supply` / UPower)**, **dual-fan RPM `hwmon` telemetry**, **dust-cleaning fan boost**, and **persistent WMI hardware controls** via DKMS and a guided CLI.
 
 ---
 
@@ -18,7 +18,7 @@ Fixes **no sound on base speakers**, **silent docked tablet speakers**, **black 
 | **Docked Android tablet speakers stay silent** (audio only plays from laptop base, unlike Windows dual-speaker output) | Tablet Smart AMP stays muted until EC WMI `LENOVO_TB_G5_CTRL` receives `AndroidSmartAmpControl(2)` | DKMS driver (`thinkbook_hybrid_wmi`) auto-enables on boot/resume/lid-open/mode-switch and releases on sleep/shutdown |
 | **Screen stays black after switching back from Android Tablet mode** until closing & reopening the lid | EC muxes `eDP-1` away from Intel `i915` to Android and back without triggering an eDP link retrain | WMI `pc_mode` uevent + udev/systemd runs a quick DPMS off→on retrain (KDE, GNOME, wlroots, X11) |
 | **Spurious "Only use built-in screen" / Display Switch popup** after returning from Tablet mode | EC fires `Notify(GFX0, 0x81)`, causing `acpi_video` (`Video Bus`) to emit `KEY_SWITCHVIDEOMODE` | `modprobe.d` quirk (`thinkbook-hybrid-video.conf`) sets `options video report_key_events=2` |
-| **No Linux control for Hybrid Center features or fan RPM telemetry** (tablet battery %, battery sharing thresholds, software Tablet switch, dual-fan RPM) | Mainline Linux has no driver for `LENOVO_TB_G5_CTRL` (`E8FFBD48-5673-1B2D-816F-C01E972A130E`) or Compal EC fan RPM registers (`0x06`/`0xFE`) | Sysfs controls + `hwmon` (`thinkbook_hybrid`) dual-fan RPM + interactive guided CLI (`thinkbook-hybrid`) |
+| **No Linux control for Hybrid Center features, tablet battery widget, or fan telemetry** (tablet battery %, battery sharing thresholds, software Tablet switch, dual-fan RPM, dust-cleaning boost) | Mainline Linux has no driver for `LENOVO_TB_G5_CTRL` (`E8FFBD48-5673-1B2D-816F-C01E972A130E`) or Compal EC fan registers (`0x06`/`0xFE`, VPC `0x59 0x77`) | Native `power_supply` tablet battery (KDE/GNOME/UPower) + `hwmon` dual-fan RPM + persistent sysfs controls & interactive CLI (`thinkbook-hybrid`) |
 
 Volume control (PipeWire / WirePlumber / PulseAudio) controls **both** the Station and docked Tablet speakers together, and DKMS rebuilds the kernel module automatically on every kernel update.
 
@@ -104,10 +104,13 @@ cat /sys/module/video/parameters/report_key_events
 # 3. DKMS driver installed for your kernel
 dkms status thinkbook-hybrid-wmi
 
-# 4. Live WMI status, decoded tablet battery %, and speaker state
+# 4. Live WMI status, decoded tablet battery %, fan RPMs, and speaker state
 thinkbook-hybrid status
 
-# 5. Kernel log check (should show TXNW2781 bound + "AndroidSmartAmpControl(2) -> 1")
+# 5. Native Linux tablet battery (UPower / desktop battery widget)
+upower -e | grep thinkbook_hybrid_tablet
+
+# 6. Kernel log check (should show TXNW2781 bound + "AndroidSmartAmpControl(2) -> 1")
 sudo dmesg | grep -iE "TXNW2781|thinkbook-hybrid-wmi"
 ```
 
@@ -121,23 +124,29 @@ Run `thinkbook-hybrid` with no arguments for an interactive menu that shows live
 thinkbook-hybrid
 ```
 
-Direct subcommands are also available for scripts and desktop shortcuts (e.g. KDE Plasma / GNOME):
+Direct subcommands are also available for scripts and desktop shortcuts (e.g. KDE Plasma / GNOME). Add `--save` to `speakers`, `battery`, or `set` (or run `thinkbook-hybrid save`) to persist settings across reboots and suspend/hibernation in `/etc/thinkbook-hybrid.conf`:
 
 ```bash
-thinkbook-hybrid status                # Show dock state, tablet battery %, fan RPMs, audio & policies
-thinkbook-hybrid speakers on           # Enable / re-trigger docked tablet speakers
-thinkbook-hybrid speakers auto-on      # Enable automatic recovery (default)
-thinkbook-hybrid battery tablet-first  # Base battery charges docked tablet up to 99%
-thinkbook-hybrid battery eq            # Base charges tablet only within EQ thresholds
-thinkbook-hybrid battery no-charge     # Stop base-to-tablet charging on battery (EQ + tablet max 0%)
-thinkbook-hybrid battery base-min 20   # Stop sharing power below 20% base battery (EQ mode)
-thinkbook-hybrid battery tablet-max 50 # Charge tablet up to 50% on battery (EQ mode)
-thinkbook-hybrid fan dust-clean        # 30s 100% full-speed dust-cleaning fan boost (auto-restores)
-thinkbook-hybrid fan dust-clean 60     # Custom duration (5-180s) dust-cleaning burst
-thinkbook-hybrid fan full              # Turn 100% full-speed fan boost ON manually
-thinkbook-hybrid fan auto              # Return fans to automatic EC thermal curve
-thinkbook-hybrid tablet                # Switch display to Android Tablet mode (add --yes to skip prompt)
+thinkbook-hybrid status                      # Show dock state, tablet battery %, fan RPMs, audio & policies
+thinkbook-hybrid speakers on                 # Enable / re-trigger docked tablet speakers
+thinkbook-hybrid speakers auto-on --save     # Enable automatic recovery (default) and save to config
+thinkbook-hybrid battery tablet-first --save # Base battery charges docked tablet up to 99% (persisted)
+thinkbook-hybrid battery eq                  # Base charges tablet only within EQ thresholds
+thinkbook-hybrid battery no-charge --save    # Stop base-to-tablet charging on battery (persisted)
+thinkbook-hybrid battery base-min 20 --save  # Stop sharing power below 20% base battery (EQ mode)
+thinkbook-hybrid battery tablet-max 50       # Charge tablet up to 50% on battery (EQ mode)
+thinkbook-hybrid fan dust-clean              # 30s 100% full-speed dust-cleaning fan boost (auto-restores)
+thinkbook-hybrid fan dust-clean 60           # Custom duration (5-180s) dust-cleaning burst
+thinkbook-hybrid fan full                    # Turn 100% full-speed fan boost ON manually
+thinkbook-hybrid fan auto                    # Return fans to automatic EC thermal curve
+thinkbook-hybrid tablet                      # Switch display to Android Tablet mode (add --yes to skip prompt)
+thinkbook-hybrid save                        # Save current live settings to /etc/thinkbook-hybrid.conf
+thinkbook-hybrid config                      # View saved persistent settings
+thinkbook-hybrid apply                       # Re-apply saved settings immediately
+thinkbook-hybrid reset-config                # Clear /etc/thinkbook-hybrid.conf (revert to EC defaults)
 ```
+
+Settings saved in `/etc/thinkbook-hybrid.conf` are automatically re-applied on every boot / module reload (via `udev` → `thinkbook-hybrid-apply.service`) and after suspend/hibernation (via `/usr/lib/systemd/system-sleep/thinkbook-hybrid-apply`).
 
 ---
 
@@ -173,19 +182,10 @@ sudo pacman -R thinkbook-plus-g5-audio-dkms
 **Other distros (installed via `install-dkms.sh`):**
 
 ```bash
-sudo rmmod thinkbook_hybrid_wmi
-sudo dkms remove thinkbook-hybrid-wmi/1.3.0 --all
-sudo rm -rf /usr/src/thinkbook-hybrid-wmi-1.3.0 \
-    /etc/modules-load.d/thinkbook-hybrid-wmi.conf \
-    /etc/modprobe.d/thinkbook-tas2781.conf \
-    /etc/modprobe.d/thinkbook-hybrid-video.conf \
-    /etc/udev/rules.d/99-thinkbook-hybrid.rules \
-    /etc/systemd/system/thinkbook-hybrid-display-reset.service \
-    /usr/lib/thinkbook-hybrid \
-    /usr/local/bin/thinkbook-hybrid
-sudo udevadm control --reload-rules
-sudo systemctl daemon-reload
+sudo bash install-dkms.sh --uninstall
 ```
+
+*(Pass `--purge` as well if you also want to remove `/etc/thinkbook-hybrid.conf` and any custom `/etc/modprobe.d/thinkbook-tas2781.conf`.)*
 
 ---
 
@@ -193,7 +193,9 @@ sudo systemctl daemon-reload
 
 All WMI controls are exposed directly by the kernel driver under `/sys/bus/wmi/devices/E8FFBD48-5673-1B2D-816F-C01E972A130E-22/` (the trailing `-22` instance suffix may vary slightly depending on BIOS version; `thinkbook-hybrid` detects it automatically).
 
-In addition, the driver registers a standard Linux `hwmon` device named **`thinkbook_hybrid`** (`/sys/class/hwmon/hwmon*/`, visible to `sensors`, KDE System Monitor, and `thinkbook-hybrid status`) exposing live dual-fan RPMs read from the Station EC (`fan1_input` / `fan1_label` = `Fan 1`, `fan2_input` / `fan2_label` = `Fan 2`).
+In addition, the driver registers two standard Linux kernel interfaces:
+- **Native Tablet Battery (`power_supply` / UPower):** `/sys/class/power_supply/thinkbook_hybrid_tablet/` exposes the docked Android Hybrid Tab battery (`capacity`, `status`, `present`, `scope=Device`) so KDE Plasma, GNOME, `upower`, and status bars display it natively alongside the Station battery (marked `Device` scope so a low tablet battery never triggers a critical laptop shutdown, and marked absent when detached).
+- **Dual-Fan RPM Telemetry (`hwmon`):** **`thinkbook_hybrid`** (`/sys/class/hwmon/hwmon*/`, visible to `sensors`, KDE System Monitor, and `thinkbook-hybrid status`) exposes live Station fan RPMs read from the EC (`fan1_input` / `fan1_label` = `Fan 1`, `fan2_input` / `fan2_label` = `Fan 2`).
 
 > **Note:** Several controls talk to the docked Android tablet through the Embedded Controller (EC). When the tablet is physically detached (`slate_status = 1`), the firmware returns `255` (`0xFF`) for tablet-dependent queries/commands.
 
@@ -220,8 +222,8 @@ In addition, the driver registers a standard Linux `hwmon` device named **`think
 - **`slate_battery_status`** (`RO`)
   Reads the EC's raw 16-bit `STBS` tablet battery status register (`GetSlateBatteryStatus`, `0x20`), printed in hex:
   - **Low byte (`val & 0xFF`):** tablet battery percentage (`0x00`–`0x64` = `0%`–`100%`).
-  - **High byte (`(val >> 8) & 0xFF`):** power state (`0x01` = Charging / AC, `0x02` = Discharging).
-  For example, `0x0164` = 100% Charging/AC and `0x0264` = 100% Discharging. `thinkbook-hybrid status` decodes this automatically.
+  - **High byte (`(val >> 8) & 0xFF`):** power state (`0x01` = Charging / AC, `0x02` = Discharging, `0x03` = Full, `0x00`/`0xFF` = Unknown / Idle).
+  For example, `0x0164` = 100% Charging/AC, `0x0264` = 100% Discharging, and `0xff4d` = 77% Unknown/Idle. Also exposed natively as `/sys/class/power_supply/thinkbook_hybrid_tablet` and decoded by `thinkbook-hybrid status`.
 - **`lid_status`** (`RO`)
   Reports the hardware lid sensor state (`GetLidStatus`, `0x11`) as `open` (raw `0xAA`) or `closed` (raw `0x55`).
 - **`hybrid_manager_status`** (`RO`)
