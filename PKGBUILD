@@ -1,7 +1,7 @@
 # Maintainer: Chris
 pkgname=thinkbook-plus-g5-audio-dkms
 pkgver=1.4.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Linux audio, display-switch, and WMI platform driver for Lenovo ThinkBook Plus Gen 5 Hybrid (21N9)"
 arch=('x86_64')
 url="https://github.com/christopher2505/thinkbook-plus-g5-audio.git"

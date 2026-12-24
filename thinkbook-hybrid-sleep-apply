@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
 # Re-apply saved /etc/thinkbook-hybrid.conf settings after suspend/hibernation.
+# On normal s2idle suspend, only settings that actually drifted are written
+# (avoiding unnecessary EC/Android WMI calls). On hibernate/hybrid-sleep,
+# --force re-writes cached EC SRAM thresholds in case the EC lost power.
 case "${1:-}" in
     post)
         [[ -r /etc/thinkbook-hybrid.conf ]] || exit 0
         PATH="/usr/local/bin:/usr/bin:/bin"
         if command -v thinkbook-hybrid >/dev/null 2>&1; then
-            thinkbook-hybrid apply --quiet || true
+            case "${2:-}" in
+                hibernate|hybrid-sleep)
+                    thinkbook-hybrid apply --quiet --force || true
+                    ;;
+                *)
+                    thinkbook-hybrid apply --quiet || true
+                    ;;
+            esac
         fi
         ;;
 esac

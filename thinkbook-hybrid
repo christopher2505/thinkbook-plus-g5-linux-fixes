@@ -13,17 +13,15 @@ WMI_SYSFS_GLOB = f"/sys/bus/wmi/devices/{WMI_GUID_PREFIX}*"
 CONFIG_PATH = "/etc/thinkbook-hybrid.conf"
 
 # Persistent sysfs attributes (applied in this order on boot/resume).
-# Dangerous one-shot attributes (slate_panel_owner, fan_full_speed) are excluded.
+# Dangerous one-shot attributes (slate_panel_owner, fan_full_speed) and
+# asymmetric/internal firmware registers (e.g. mtp_and_acm, where Get=1 means
+# ON while Set=1 means OFF in EC firmware) are intentionally excluded.
 PERSISTABLE_ATTRS = {
     "auto_enable": (0, 1),
     "base_battery_output_policy": (0, 255),
     "base_battery_min_level": (0, 100),
     "tablet_charge_max_level": (0, 100),
-    "hybrid_audio_policy": (0, 255),
-    "hybrid_camera_policy": (0, 255),
-    "mtp_and_acm": (0, 255),
     "smart_key_swap": (0, 255),
-    "animation_function": (0, 2),
 }
 
 SLATE_STATUS_MAP = {
@@ -163,7 +161,7 @@ def fmt_threshold(raw, default_pct):
     return f"{raw}%"
 
 
-def load_config(path=CONFIG_PATH):
+def load_config(path=CONFIG_PATH, quiet=False):
     cfg = {}
     if not os.path.exists(path):
         return cfg
@@ -174,24 +172,29 @@ def load_config(path=CONFIG_PATH):
                 if not line:
                     continue
                 if "=" not in line:
-                    print(f"Warning: ignoring malformed line {lineno} in {path}", file=sys.stderr)
+                    if not quiet:
+                        print(f"Warning: ignoring malformed line {lineno} in {path}", file=sys.stderr)
                     continue
                 key, val_s = [p.strip() for p in line.split("=", 1)]
                 if key not in PERSISTABLE_ATTRS:
-                    print(f"Warning: ignoring unknown/non-persistent key '{key}' in {path}", file=sys.stderr)
+                    if not quiet:
+                        print(f"Warning: ignoring unsupported/non-persistent key '{key}' in {path}", file=sys.stderr)
                     continue
                 lo, hi = PERSISTABLE_ATTRS[key]
                 try:
                     val = int(val_s, 0)
                 except ValueError:
-                    print(f"Warning: ignoring invalid integer for '{key}' in {path}", file=sys.stderr)
+                    if not quiet:
+                        print(f"Warning: ignoring invalid integer for '{key}' in {path}", file=sys.stderr)
                     continue
                 if not (lo <= val <= hi):
-                    print(f"Warning: ignoring out-of-range value {val} for '{key}' ({lo}-{hi}) in {path}", file=sys.stderr)
+                    if not quiet:
+                        print(f"Warning: ignoring out-of-range value {val} for '{key}' ({lo}-{hi}) in {path}", file=sys.stderr)
                     continue
                 cfg[key] = val
     except OSError as exc:
-        print(f"Warning: could not read {path}: {exc.strerror}", file=sys.stderr)
+        if not quiet:
+            print(f"Warning: could not read {path}: {exc.strerror}", file=sys.stderr)
     return cfg
 
 
@@ -262,7 +265,7 @@ def remove_config_file(path=CONFIG_PATH):
 
 
 def update_saved_settings(updates, path=CONFIG_PATH):
-    cfg = load_config(path)
+    cfg = load_config(path, quiet=True)
     for key, val in updates.items():
         if key in PERSISTABLE_ATTRS:
             cfg[key] = int(val)
@@ -270,7 +273,7 @@ def update_saved_settings(updates, path=CONFIG_PATH):
 
 
 def save_current_settings(wmi_dir, path=CONFIG_PATH):
-    existing = load_config(path)
+    existing = load_config(path, quiet=True)
     cfg = {}
     for key, (lo, hi) in PERSISTABLE_ATTRS.items():
         raw = read_attr(wmi_dir, key)
@@ -291,27 +294,37 @@ def save_current_settings(wmi_dir, path=CONFIG_PATH):
     return write_config_file(cfg, path), cfg
 
 
-def apply_saved_settings(wmi_dir, path=CONFIG_PATH, quiet=False):
+def apply_saved_settings(wmi_dir, path=CONFIG_PATH, quiet=False, force=False):
     if not os.path.exists(path):
         if not quiet:
             print(f"No saved config found at {path}.")
         return True
-    cfg = load_config(path)
+    cfg = load_config(path, quiet=quiet)
     if not cfg:
         if not quiet:
             print(f"No settings configured in {path}.")
         return True
     ok = True
     applied = 0
+    skipped = 0
     for key in PERSISTABLE_ATTRS:
         if key not in cfg:
             continue
+        if not force:
+            cur_raw = read_attr(wmi_dir, key)
+            if cur_raw is not None and cur_raw != "unset" and not cur_raw.startswith("<error:"):
+                try:
+                    if int(cur_raw, 0) == cfg[key]:
+                        skipped += 1
+                        continue
+                except ValueError:
+                    pass
         if write_attr(wmi_dir, key, cfg[key]):
             applied += 1
         else:
             ok = False
     if not quiet:
-        print(f"Applied {applied}/{len(cfg)} saved setting(s) from {path}.")
+        print(f"Applied {applied} setting(s) ({skipped} already up to date) from {path}.")
     return ok
 
 
@@ -383,7 +396,7 @@ def print_status(wmi_dir):
     print(f"  USB MTP & ACM:          {fmt_val(mtp)}")
     print(f"  Smart Key swap:         {fmt_val(skey)}")
     print(f"  Panel auto-switch:      {fmt_val(anim)}")
-    saved_cfg = load_config()
+    saved_cfg = load_config(quiet=True)
     if os.path.exists(CONFIG_PATH):
         print(f"  Saved config:           {CONFIG_PATH} ({len(saved_cfg)} setting(s))")
     else:
@@ -659,6 +672,7 @@ def main():
     sub.add_parser("save", help="Save current live settings to /etc/thinkbook-hybrid.conf")
     p_apply = sub.add_parser("apply", help="Apply saved settings from /etc/thinkbook-hybrid.conf")
     p_apply.add_argument("-q", "--quiet", action="store_true", help="Suppress informational output")
+    p_apply.add_argument("-f", "--force", action="store_true", help="Write all saved settings even if live values match")
     sub.add_parser("reset-config", help="Remove /etc/thinkbook-hybrid.conf")
 
     args = parser.parse_args()
@@ -700,7 +714,7 @@ def main():
         return 1
 
     if args.cmd == "apply":
-        return 0 if apply_saved_settings(wmi_dir, quiet=args.quiet) else 1
+        return 0 if apply_saved_settings(wmi_dir, quiet=args.quiet, force=args.force) else 1
 
     if args.cmd == "speakers":
         mapping = {
